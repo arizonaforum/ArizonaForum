@@ -57,6 +57,14 @@ const send = (peer, message) =>
 // ====================== Проверка ======================
 
 async function runOnce() {
+  try {
+    return await runOnceInner();
+  } finally {
+    await closeBrowser();
+  }
+}
+
+async function runOnceInner() {
   const state = await workerCall("/api/state");
   const report = { subs: 0, checked: 0, sent: 0, errors: [] };
 
@@ -127,6 +135,7 @@ async function runOnce() {
 }
 
 async function getHtml(url) {
+  if (process.env.USE_BROWSER === "1") return getHtmlBrowser(url);
   const headers = {
     "User-Agent": USER_AGENT,
     Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -139,6 +148,65 @@ async function getHtml(url) {
     throw new Error(`форум ответил ${r.status}` + ([401, 403, 503].includes(r.status) ? " (возможно, блокирует этот сервер)" : ""));
   }
   return { html: await r.text(), url: r.url };
+}
+
+// ====================== Настоящий браузер (Playwright) ======================
+// Нужен, когда форум показывает «Проверку браузера»: обычный запрос её не проходит.
+
+let browserState = null;
+
+async function openBrowser(origin) {
+  if (browserState) return browserState;
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.CHROME_PATH || undefined,
+    args: ["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+  });
+  const context = await browser.newContext({
+    userAgent: process.env.USER_AGENT || undefined,
+    locale: "ru-RU",
+    viewport: { width: 1366, height: 768 },
+  });
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+  });
+  if (FORUM_COOKIE) {
+    const cookies = FORUM_COOKIE.split(";")
+      .map((c) => c.trim())
+      .filter((c) => c.includes("="))
+      .map((c) => ({ name: c.slice(0, c.indexOf("=")).trim(), value: c.slice(c.indexOf("=") + 1).trim(), url: origin }));
+    await context.addCookies(cookies);
+  }
+  browserState = { browser, context };
+  return browserState;
+}
+
+async function closeBrowser() {
+  if (browserState) {
+    await browserState.browser.close().catch(() => {});
+    browserState = null;
+  }
+}
+
+const CHALLENGE = /Проверка браузера|Just a moment|Checking your browser/i;
+
+async function getHtmlBrowser(url) {
+  const { context } = await openBrowser(new URL(url).origin);
+  const page = await context.newPage();
+  try {
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
+    // Ждём, пока проверка браузера пройдёт и страница перезагрузится (до ~25 секунд)
+    for (let i = 0; i < 25; i++) {
+      const title = await page.title().catch(() => "");
+      if (title && !CHALLENGE.test(title)) break;
+      await page.waitForTimeout(1000);
+    }
+    await page.waitForLoadState("domcontentloaded").catch(() => {});
+    return { html: await page.content(), url: page.url() };
+  } finally {
+    await page.close().catch(() => {});
+  }
 }
 
 async function readThread(base, minCursor) {

@@ -203,6 +203,8 @@ async function getHtmlBrowser(url) {
       await page.waitForTimeout(1000);
     }
     await page.waitForLoadState("domcontentloaded").catch(() => {});
+    // Даём списку тем или сообщений появиться (если он подгружается с задержкой)
+    await page.waitForSelector(".structItem--thread, article.message", { timeout: 8000 }).catch(() => {});
     return { html: await page.content(), url: page.url() };
   } finally {
     await page.close().catch(() => {});
@@ -241,6 +243,9 @@ function pageInfo(r) {
   const t = (r.html.match(/<title>([\s\S]*?)<\/title>/) || [])[1];
   const count = (re) => (r.html.match(re) || []).length;
   let out = `Получена страница «${t ? clean(t).slice(0, 80) : "без заголовка"}», ${r.html.length} символов, адрес ${new URL(r.url).pathname}. `;
+  const logged = (r.html.match(/data-logged-in="(true|false)"/) || [])[1];
+  const names = FORUM_COOKIE.split(";").map((c) => c.split("=")[0].trim()).filter(Boolean).join(",");
+  out += `Вошли в аккаунт: ${logged === "true" ? "да" : logged === "false" ? "НЕТ (гость)" : "не определено"}. Переданы куки: ${names || "нет"}. `;
   out += `Найдено: structItem=${count(/structItem/g)}, js-threadListItem=${count(/js-threadListItem-\d+/g)}, ссылок /threads/=${count(/href="[^"]*\/threads\//g)}, article=${count(/<article/g)}.`;
   const i = r.html.search(/href="[^"]*\/threads\//);
   if (i > -1) {

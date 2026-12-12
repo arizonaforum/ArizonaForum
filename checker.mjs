@@ -1,7 +1,7 @@
 // Проверка форума (XenForo) и отправка новостей в беседы ВК.
 // Список ссылок и отметки «что уже отправлено» хранятся в воркере Cloudflare (/api/state).
-// Запуск: GitHub Actions по расписанию (node checker.mjs) или на своём компьютере
-// (node checker.mjs --loop 300 — проверять каждые 300 секунд).
+// Запуск: GitHub Actions (node checker.mjs --loop 60 --for 270: проверять раз в минуту ~4.5 минуты)
+// или на своём компьютере (node checker.mjs --loop 60 — проверять каждые 60 секунд без остановки).
 //
 // Нужны переменные окружения:
 //   WORKER_URL    адрес воркера, например https://имя.аккаунт.workers.dev
@@ -9,6 +9,8 @@
 //   VK_TOKEN      ключ доступа сообщества (право «сообщения»)
 //   FORUM_COOKIE  (необязательно) куки форума, если нужен вход
 //   USER_AGENT    (желательно тот же, что у браузера, из которого взяты куки)
+
+import { existsSync } from "node:fs";
 
 const API_VERSION = "5.199";
 const { WORKER_URL, API_KEY, VK_TOKEN } = process.env;
@@ -37,6 +39,9 @@ function parseCookies(raw) {
     .filter((c) => c.includes("="))
     .map((c) => ({ name: c.slice(0, c.indexOf("=")).trim(), value: c.slice(c.indexOf("=") + 1).trim() }));
 }
+// В разделах (жалобы) не присылаем темы, у которых уже есть тег: «Рассмотрено», «Отказано», «На рассмотрении» и т.п.
+// Отключить: переменная SKIP_PREFIXED=0
+const SKIP_PREFIXED = process.env.SKIP_PREFIXED !== "0";
 const COOKIES = parseCookies(FORUM_COOKIE);
 const COOKIE_HEADER = COOKIES.map((c) => `${c.name}=${c.value}`).join("; ");
 
@@ -80,14 +85,6 @@ const send = (peer, message) =>
 // ====================== Проверка ======================
 
 async function runOnce() {
-  try {
-    return await runOnceInner();
-  } finally {
-    await closeBrowser();
-  }
-}
-
-async function runOnceInner() {
   const state = await workerCall("/api/state");
   const report = { subs: 0, checked: 0, sent: 0, errors: [] };
 
@@ -136,7 +133,8 @@ async function runOnceInner() {
       }
 
       const kw = mem.sub.kw || [];
-      const shown = kw.length ? fresh.filter((i) => matches(i, kw)) : fresh;
+      const candidates = g.sub.kind === "forum" && SKIP_PREFIXED ? fresh.filter((i) => !i.prefix) : fresh;
+      const shown = kw.length ? candidates.filter((i) => matches(i, kw)) : candidates;
 
       if (shown.length) {
         try {
@@ -183,7 +181,7 @@ async function openBrowser(origin) {
   const { chromium } = await import("playwright");
   const browser = await chromium.launch({
     headless: true,
-    executablePath: process.env.CHROME_PATH || undefined,
+    executablePath: process.env.CHROME_PATH && existsSync(process.env.CHROME_PATH) ? process.env.CHROME_PATH : undefined,
     args: ["--disable-blink-features=AutomationControlled", "--no-sandbox"],
   });
   const context = await browser.newContext({
@@ -422,7 +420,7 @@ function formatReport(sub, title, items, origin) {
 
 // ====================== Запуск ======================
 
-export { runOnce };
+export { runOnce, closeBrowser };
 
 async function main() {
   for (const k of ["WORKER_URL", "API_KEY", "VK_TOKEN"]) {
@@ -431,19 +429,30 @@ async function main() {
       process.exit(1);
     }
   }
-  const loopIdx = process.argv.indexOf("--loop");
-  const every = loopIdx > -1 ? Math.max(60, Number(process.argv[loopIdx + 1]) || 300) : 0;
+  const argNum = (name) => {
+    const i = process.argv.indexOf(name);
+    return i > -1 ? Number(process.argv[i + 1]) || 0 : 0;
+  };
+  const every = argNum("--loop") ? Math.max(30, argNum("--loop")) : 0; // проверять каждые N секунд
+  const forSec = argNum("--for"); // и так не дольше M секунд (для GitHub Actions)
+  const startedAt = Date.now();
 
-  do {
-    try {
-      const r = await runOnce();
-      console.log(`Ссылок: ${r.subs}, проверено: ${r.checked}, отправлено уведомлений: ${r.sent}`);
-      for (const e of r.errors) console.log(`::warning::${e}`);
-    } catch (e) {
-      console.log(`::warning::${e.message}`);
+  try {
+    while (true) {
+      try {
+        const r = await runOnce();
+        console.log(`Ссылок: ${r.subs}, проверено: ${r.checked}, отправлено уведомлений: ${r.sent}`);
+        for (const e of r.errors) console.log(`::warning::${e}`);
+      } catch (e) {
+        console.log(`::warning::${e.message}`);
+      }
+      if (!every) break;
+      if (forSec && Date.now() - startedAt + every * 1000 > forSec * 1000) break;
+      await sleep(every * 1000);
     }
-    if (every) await sleep(every * 1000);
-  } while (every);
+  } finally {
+    await closeBrowser();
+  }
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) main();

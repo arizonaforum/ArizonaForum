@@ -145,7 +145,7 @@ async function readThread(base, minCursor) {
   const first = await getHtml(`${base}/page-9999`); // XenForo перекидывает на последнюю страницу
   let page = pageOf(first.url);
   let items = parsePosts(first.html, minCursor);
-  if (!items.length) throw new Error("сообщения не найдены (защита форума, нужен вход или неверная ссылка)");
+  if (!items.length) throw new Error("сообщения не найдены (защита форума, нужен вход или неверная ссылка). " + pageInfo(first));
   const title = parseTitle(first.html);
 
   // Если набежало больше, чем на одной странице, заходим на предыдущие
@@ -162,11 +162,17 @@ async function readThread(base, minCursor) {
 async function readForum(base) {
   const r = await getHtml(`${base}/?order=post_date&direction=desc`); // новые темы сверху
   const items = parseThreads(r.html, new URL(base).origin);
-  if (!items.length) throw new Error("темы не найдены (защита форума, нужен вход или неверная ссылка)");
+  if (!items.length) throw new Error("темы не найдены (защита форума, нужен вход или неверная ссылка). " + pageInfo(r));
   return { title: parseTitle(r.html), items: items.sort((a, b) => a.id - b.id) };
 }
 
 // ====================== Разбор страниц ======================
+
+// Для диагностики: что за страница пришла вместо списка
+function pageInfo(r) {
+  const t = (r.html.match(/<title>([\s\S]*?)<\/title>/) || [])[1];
+  return `Получена страница «${t ? clean(t).slice(0, 80) : "без заголовка"}», ${r.html.length} символов, адрес ${new URL(r.url).pathname}`;
+}
 
 function pageOf(url) {
   const m = url.match(/\/page-(\d+)/);

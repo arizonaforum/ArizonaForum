@@ -17,6 +17,29 @@ const USER_AGENT =
   process.env.USER_AGENT ||
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
+// Куки: принимаем строку «имя=значение; имя=значение» или JSON-экспорт из Cookie Editor
+function parseCookies(raw) {
+  const str = String(raw || "").trim();
+  if (!str) return [];
+  if (str.startsWith("[") || str.startsWith("{")) {
+    try {
+      const j = JSON.parse(str);
+      const arr = Array.isArray(j) ? j : j.cookies || [];
+      return arr.filter((c) => c && c.name && c.value !== undefined).map((c) => ({ name: String(c.name), value: String(c.value) }));
+    } catch {
+      return [];
+    }
+  }
+  return str
+    .replace(/^cookie:\s*/i, "")
+    .split(";")
+    .map((c) => c.trim())
+    .filter((c) => c.includes("="))
+    .map((c) => ({ name: c.slice(0, c.indexOf("=")).trim(), value: c.slice(c.indexOf("=") + 1).trim() }));
+}
+const COOKIES = parseCookies(FORUM_COOKIE);
+const COOKIE_HEADER = COOKIES.map((c) => `${c.name}=${c.value}`).join("; ");
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ====================== Воркер (настройки) ======================
@@ -142,7 +165,7 @@ async function getHtml(url) {
     "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
     "Upgrade-Insecure-Requests": "1",
   };
-  if (FORUM_COOKIE) headers["Cookie"] = FORUM_COOKIE;
+  if (COOKIE_HEADER) headers["Cookie"] = COOKIE_HEADER;
   const r = await fetch(url, { headers, redirect: "follow" });
   if (!r.ok) {
     throw new Error(`форум ответил ${r.status}` + ([401, 403, 503].includes(r.status) ? " (возможно, блокирует этот сервер)" : ""));
@@ -171,12 +194,8 @@ async function openBrowser(origin) {
   await context.addInitScript(() => {
     Object.defineProperty(navigator, "webdriver", { get: () => undefined });
   });
-  if (FORUM_COOKIE) {
-    const cookies = FORUM_COOKIE.split(";")
-      .map((c) => c.trim())
-      .filter((c) => c.includes("="))
-      .map((c) => ({ name: c.slice(0, c.indexOf("=")).trim(), value: c.slice(c.indexOf("=") + 1).trim(), url: origin }));
-    await context.addCookies(cookies);
+  if (COOKIES.length) {
+    await context.addCookies(COOKIES.map((c) => ({ name: c.name, value: c.value, url: origin })));
   }
   browserState = { browser, context };
   return browserState;
@@ -244,8 +263,11 @@ function pageInfo(r) {
   const count = (re) => (r.html.match(re) || []).length;
   let out = `Получена страница «${t ? clean(t).slice(0, 80) : "без заголовка"}», ${r.html.length} символов, адрес ${new URL(r.url).pathname}. `;
   const logged = (r.html.match(/data-logged-in="(true|false)"/) || [])[1];
-  const names = FORUM_COOKIE.split(";").map((c) => c.split("=")[0].trim()).filter(Boolean).join(",");
-  out += `Вошли в аккаунт: ${logged === "true" ? "да" : logged === "false" ? "НЕТ (гость)" : "не определено"}. Переданы куки: ${names || "нет"}. `;
+  const names = COOKIES.map((c) => c.name).join(", ");
+  out += `Вошли в аккаунт: ${logged === "true" ? "да" : logged === "false" ? "НЕТ (гость)" : "не определено"}. `;
+  out += COOKIES.length
+    ? `Передано куки: ${COOKIES.length} (${names}). `
+    : `КУКИ НЕ РАСПОЗНАНЫ: секрет FORUM_COOKIE должен быть в виде имя=значение; имя=значение (или JSON-экспорт из Cookie Editor). `;
   out += `Найдено: structItem=${count(/structItem/g)}, js-threadListItem=${count(/js-threadListItem-\d+/g)}, ссылок /threads/=${count(/href="[^"]*\/threads\//g)}, article=${count(/<article/g)}.`;
   const i = r.html.search(/href="[^"]*\/threads\//);
   if (i > -1) {

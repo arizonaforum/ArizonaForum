@@ -8,7 +8,7 @@
 //   API_KEY       тот же ключ, что в переменной API_KEY воркера
 //   VK_TOKEN      ключ доступа сообщества (право «сообщения»)
 //   FORUM_COOKIE  (необязательно) куки форума, если нужен вход
-//   USER_AGENT    (необязательно) User-Agent браузера
+//   USER_AGENT    (желательно тот же, что у браузера, из которого взяты куки)
 
 const API_VERSION = "5.199";
 const { WORKER_URL, API_KEY, VK_TOKEN } = process.env;
@@ -127,7 +127,12 @@ async function runOnce() {
 }
 
 async function getHtml(url) {
-  const headers = { "User-Agent": USER_AGENT, "Accept-Language": "ru-RU,ru;q=0.9" };
+  const headers = {
+    "User-Agent": USER_AGENT,
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Upgrade-Insecure-Requests": "1",
+  };
   if (FORUM_COOKIE) headers["Cookie"] = FORUM_COOKIE;
   const r = await fetch(url, { headers, redirect: "follow" });
   if (!r.ok) {

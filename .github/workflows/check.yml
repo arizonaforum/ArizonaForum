@@ -1,9 +1,9 @@
 name: forum-check
 
 on:
-  schedule:
-    - cron: "*/5 * * * *"
   workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *" # запасной вариант; основной запуск делает таймер Cloudflare
 
 concurrency:
   group: forum-check
@@ -15,22 +15,16 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - name: Cache browser
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-v1
-      - name: Install browser
+      - name: Install Playwright
         run: |
           npm install --no-save playwright
-          npx playwright install --with-deps chromium
+          if ! command -v google-chrome >/dev/null; then npx playwright install --with-deps chromium; fi
       - name: Check forum
-        run: node checker.mjs
+        # раз в минуту, примерно 4,5 минуты; следующий запуск встанет в очередь и продолжит без паузы
+        run: node checker.mjs --loop 60 --for 270
         env:
           USE_BROWSER: "1"
+          CHROME_PATH: /usr/bin/google-chrome
           WORKER_URL: ${{ secrets.WORKER_URL }}
           API_KEY: ${{ secrets.API_KEY }}
           VK_TOKEN: ${{ secrets.VK_TOKEN }}

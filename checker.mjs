@@ -1,0 +1,330 @@
+// Проверка форума (XenForo) и отправка новостей в беседы ВК.
+// Список ссылок и отметки «что уже отправлено» хранятся в воркере Cloudflare (/api/state).
+// Запуск: GitHub Actions по расписанию (node checker.mjs) или на своём компьютере
+// (node checker.mjs --loop 300 — проверять каждые 300 секунд).
+//
+// Нужны переменные окружения:
+//   WORKER_URL    адрес воркера, например https://имя.аккаунт.workers.dev
+//   API_KEY       тот же ключ, что в переменной API_KEY воркера
+//   VK_TOKEN      ключ доступа сообщества (право «сообщения»)
+//   FORUM_COOKIE  (необязательно) куки форума, если нужен вход
+//   USER_AGENT    (необязательно) User-Agent браузера
+
+const API_VERSION = "5.199";
+const { WORKER_URL, API_KEY, VK_TOKEN } = process.env;
+const FORUM_COOKIE = process.env.FORUM_COOKIE || "";
+const USER_AGENT =
+  process.env.USER_AGENT ||
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ====================== Воркер (настройки) ======================
+
+async function workerCall(path, method = "GET", body) {
+  const r = await fetch(WORKER_URL.replace(/\/+$/, "") + path, {
+    method,
+    headers: { Authorization: `Bearer ${API_KEY}`, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!r.ok) throw new Error(`воркер ответил ${r.status} (проверьте WORKER_URL и API_KEY)`);
+  return r.json();
+}
+
+// ====================== ВКонтакте ======================
+
+async function vk(method, params) {
+  const body = new URLSearchParams({ ...params, access_token: VK_TOKEN, v: API_VERSION });
+  const r = await fetch(`https://api.vk.com/method/${method}`, { method: "POST", body });
+  const data = await r.json();
+  if (data.error) {
+    const err = new Error(`VK ${data.error.error_code}: ${data.error.error_msg}`);
+    err.code = data.error.error_code;
+    throw err;
+  }
+  return data.response;
+}
+
+const send = (peer, message) =>
+  vk("messages.send", {
+    peer_id: peer,
+    random_id: Math.floor(Math.random() * 2147483647),
+    message: String(message).slice(0, 4000),
+    dont_parse_links: 1,
+    disable_mentions: 1,
+  });
+
+// ====================== Проверка ======================
+
+async function runOnce() {
+  const state = await workerCall("/api/state");
+  const report = { subs: 0, checked: 0, sent: 0, errors: [] };
+
+  // Одну и ту же ссылку, за которой следят несколько бесед, читаем один раз
+  const groups = new Map();
+  for (const c of state.chats) {
+    for (const sub of c.subs) {
+      if (!groups.has(sub.id)) groups.set(sub.id, { sub, members: [] });
+      groups.get(sub.id).members.push({ peer: c.peer, sub, cursor: sub.cursor });
+    }
+  }
+  report.subs = groups.size;
+
+  const updates = [];
+  const drop = new Set();
+  let n = 0;
+
+  for (const [id, g] of groups) {
+    n++;
+    const origin = new URL(g.sub.url).origin;
+    let minCursor = null;
+    for (const m of g.members) {
+      if (m.cursor !== null && (minCursor === null || m.cursor < minCursor)) minCursor = m.cursor;
+    }
+
+    let data;
+    try {
+      data = g.sub.kind === "forum" ? await readForum(g.sub.url) : await readThread(g.sub.url, minCursor);
+    } catch (e) {
+      report.errors.push(`ссылка №${n}: ${e.message}`);
+      continue;
+    }
+    report.checked++;
+    const latest = data.items[data.items.length - 1].id;
+
+    for (const mem of g.members) {
+      // Первый раз: просто запоминаем, что уже есть, ничего не отправляем
+      if (mem.cursor === null) {
+        updates.push({ peer: mem.peer, id, cursor: latest, title: data.title });
+        continue;
+      }
+      const fresh = data.items.filter((i) => i.id > mem.cursor);
+      if (!fresh.length) {
+        if (data.title && data.title !== mem.sub.title) updates.push({ peer: mem.peer, id, cursor: mem.cursor, title: data.title });
+        continue;
+      }
+
+      const kw = mem.sub.kw || [];
+      const shown = kw.length ? fresh.filter((i) => matches(i, kw)) : fresh;
+
+      if (shown.length) {
+        try {
+          await send(mem.peer, formatReport(mem.sub, data.title, shown, origin));
+          report.sent++;
+          await sleep(400);
+        } catch (e) {
+          if (e.code === 917 || e.code === 945) drop.add(mem.peer); // бота убрали из беседы
+          else report.errors.push(`не удалось написать в беседу: ${e.message}`);
+          continue; // отметку не двигаем, попробуем снова
+        }
+      }
+      updates.push({ peer: mem.peer, id, cursor: fresh[fresh.length - 1].id, title: data.title });
+    }
+  }
+
+  if (updates.length || drop.size) await workerCall("/api/state", "POST", { updates, drop: [...drop] });
+  return report;
+}
+
+async function getHtml(url) {
+  const headers = { "User-Agent": USER_AGENT, "Accept-Language": "ru-RU,ru;q=0.9" };
+  if (FORUM_COOKIE) headers["Cookie"] = FORUM_COOKIE;
+  const r = await fetch(url, { headers, redirect: "follow" });
+  if (!r.ok) {
+    throw new Error(`форум ответил ${r.status}` + ([401, 403, 503].includes(r.status) ? " (возможно, блокирует этот сервер)" : ""));
+  }
+  return { html: await r.text(), url: r.url };
+}
+
+async function readThread(base, minCursor) {
+  const first = await getHtml(`${base}/page-9999`); // XenForo перекидывает на последнюю страницу
+  let page = pageOf(first.url);
+  let items = parsePosts(first.html, minCursor);
+  if (!items.length) throw new Error("сообщения не найдены (защита форума, нужен вход или неверная ссылка)");
+  const title = parseTitle(first.html);
+
+  // Если набежало больше, чем на одной странице, заходим на предыдущие
+  let extra = 0;
+  while (page > 1 && minCursor !== null && Math.min(...items.map((p) => p.id)) > minCursor && extra < 3) {
+    page--;
+    extra++;
+    const prev = await getHtml(`${base}/page-${page}`);
+    items = items.concat(parsePosts(prev.html, minCursor));
+  }
+  return { title, items: items.sort((a, b) => a.id - b.id) };
+}
+
+async function readForum(base) {
+  const r = await getHtml(`${base}/?order=post_date&direction=desc`); // новые темы сверху
+  const items = parseThreads(r.html, new URL(base).origin);
+  if (!items.length) throw new Error("темы не найдены (защита форума, нужен вход или неверная ссылка)");
+  return { title: parseTitle(r.html), items: items.sort((a, b) => a.id - b.id) };
+}
+
+// ====================== Разбор страниц ======================
+
+function pageOf(url) {
+  const m = url.match(/\/page-(\d+)/);
+  return m ? Number(m[1]) : 1;
+}
+
+function parseTitle(html) {
+  const h1 = html.match(/<h1 class="p-title-value">([\s\S]*?)<\/h1>/);
+  if (h1) return clean(h1[1]) || "без названия";
+  const t = html.match(/<title>([\s\S]*?)<\/title>/);
+  return t ? clean(t[1]).split(" | ")[0] : "без названия";
+}
+
+// Сообщения темы. Тексты разбираем только у новых (id > minId)
+function parsePosts(html, minId) {
+  const re = /<article[^>]*\bdata-content="post-(\d+)"[^>]*>/g;
+  const starts = [];
+  let m;
+  while ((m = re.exec(html))) starts.push({ id: Number(m[1]), index: m.index, tag: m[0] });
+
+  const posts = [];
+  for (let i = 0; i < starts.length; i++) {
+    const s = starts[i];
+    const post = { id: s.id };
+    if (minId === null || minId === undefined || s.id > minId) {
+      post.author = decodeEntities((s.tag.match(/data-author="([^"]*)"/) || [])[1] || "неизвестно");
+      post.text = "";
+      const chunk = html.slice(s.index, i + 1 < starts.length ? starts[i + 1].index : html.length);
+      const open = chunk.match(/<div class="bbWrapper"[^>]*>/);
+      if (open) {
+        const from = open.index + open[0].length;
+        const endMatch = chunk.slice(from).match(/<div[^>]*js-selectToQuoteEnd/);
+        post.text = toText(chunk.slice(from, endMatch ? from + endMatch.index : chunk.length));
+      }
+    }
+    posts.push(post);
+  }
+  return posts;
+}
+
+// Темы раздела
+function parseThreads(html, origin) {
+  const re = /<div[^>]*\bjs-threadListItem-(\d+)[^>]*>/g;
+  const starts = [];
+  let m;
+  while ((m = re.exec(html))) starts.push({ id: Number(m[1]), index: m.index, tag: m[0] });
+
+  const items = [];
+  for (let i = 0; i < starts.length; i++) {
+    const s = starts[i];
+    const chunk = html.slice(s.index, i + 1 < starts.length ? starts[i + 1].index : html.length);
+    const item = { id: s.id };
+    item.author = decodeEntities((s.tag.match(/data-author="([^"]*)"/) || [])[1] || "неизвестно");
+    item.title = "(без названия)";
+    item.link = `${origin}/threads/${s.id}/`;
+    item.prefix = "";
+    const block = (chunk.match(/<div class="structItem-title">([\s\S]*?)<\/div>/) || [])[1] || "";
+    const a = block.match(/<a href="([^"]*\/threads\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/);
+    if (a) {
+      item.title = clean(a[2]) || item.title;
+      try {
+        const u = new URL(decodeEntities(a[1]), origin);
+        u.hash = "";
+        item.link = u.href;
+      } catch {}
+    }
+    const label = block.match(/<span class="label[^"]*"[^>]*>([\s\S]*?)<\/span>/);
+    if (label) item.prefix = clean(label[1]);
+    items.push(item);
+  }
+  return items;
+}
+
+function toText(h) {
+  let prev;
+  do {
+    prev = h;
+    h = h.replace(/<blockquote[^>]*>(?:(?!<blockquote)[\s\S])*?<\/blockquote>/gi, ""); // цитаты
+  } while (h !== prev);
+  h = h
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|li)>/gi, "\n")
+    .replace(/<img[^>]*>/gi, (tag) => (/smilie/i.test(tag) ? (tag.match(/alt="([^"]*)"/) || [, ""])[1] : " [фото] "))
+    .replace(/<[^>]+>/g, "");
+  return decodeEntities(h)
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function clean(h) {
+  return decodeEntities(h.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+}
+
+function decodeEntities(s) {
+  return s
+    .replace(/&nbsp;/g, " ")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&amp;/g, "&");
+}
+
+// ====================== Прочее ======================
+
+function matches(item, kw) {
+  const hay = `${item.text || ""} ${item.title || ""} ${item.author || ""}`.toLowerCase();
+  return kw.some((k) => hay.includes(k.toLowerCase()));
+}
+
+function trunc(s, n) {
+  return s.length > n ? s.slice(0, n - 1) + "…" : s;
+}
+
+function formatReport(sub, title, items, origin) {
+  const total = items.length;
+  const head =
+    sub.kind === "forum" ? `🆕 Новые темы в разделе «${title}»: ${total}` : `🔔 Новые сообщения в теме «${title}»: ${total}`;
+  const per = Math.max(200, Math.min(1500, Math.floor(2800 / total)));
+  const parts = [head, ""];
+  let used = head.length;
+  let shown = 0;
+  for (const it of items) {
+    const entry =
+      sub.kind === "forum"
+        ? `• ${it.prefix ? `[${it.prefix}] ` : ""}${it.title}\nАвтор: ${it.author}\n${it.link}`
+        : `• ${it.author}:\n${trunc(it.text || "(без текста, возможно только фото)", per)}\n${origin}/posts/${it.id}/`;
+    if (used + entry.length > 3800) break;
+    parts.push(entry, "");
+    used += entry.length + 1;
+    shown++;
+  }
+  if (shown < total) parts.push(`…и ещё ${total - shown}. Откройте: ${sub.url}`);
+  return parts.join("\n").trim();
+}
+
+// ====================== Запуск ======================
+
+export { runOnce };
+
+async function main() {
+  for (const k of ["WORKER_URL", "API_KEY", "VK_TOKEN"]) {
+    if (!process.env[k]) {
+      console.error(`Не задана переменная ${k}`);
+      process.exit(1);
+    }
+  }
+  const loopIdx = process.argv.indexOf("--loop");
+  const every = loopIdx > -1 ? Math.max(60, Number(process.argv[loopIdx + 1]) || 300) : 0;
+
+  do {
+    try {
+      const r = await runOnce();
+      console.log(`Ссылок: ${r.subs}, проверено: ${r.checked}, отправлено уведомлений: ${r.sent}`);
+      for (const e of r.errors) console.log(`::warning::${e}`);
+    } catch (e) {
+      console.log(`::warning::${e.message}`);
+    }
+    if (every) await sleep(every * 1000);
+  } while (every);
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) main();

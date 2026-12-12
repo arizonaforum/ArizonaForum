@@ -236,10 +236,23 @@ async function readForum(base) {
 
 // ====================== Разбор страниц ======================
 
-// Для диагностики: что за страница пришла вместо списка
+// Для диагностики: что за страница пришла вместо списка (без текстов и имён, только структура)
 function pageInfo(r) {
   const t = (r.html.match(/<title>([\s\S]*?)<\/title>/) || [])[1];
-  return `Получена страница «${t ? clean(t).slice(0, 80) : "без заголовка"}», ${r.html.length} символов, адрес ${new URL(r.url).pathname}`;
+  const count = (re) => (r.html.match(re) || []).length;
+  let out = `Получена страница «${t ? clean(t).slice(0, 80) : "без заголовка"}», ${r.html.length} символов, адрес ${new URL(r.url).pathname}. `;
+  out += `Найдено: structItem=${count(/structItem/g)}, js-threadListItem=${count(/js-threadListItem-\d+/g)}, ссылок /threads/=${count(/href="[^"]*\/threads\//g)}, article=${count(/<article/g)}.`;
+  const i = r.html.search(/href="[^"]*\/threads\//);
+  if (i > -1) {
+    const around = r.html.slice(Math.max(0, i - 1800), i + 100);
+    const tags = [...around.matchAll(/<(\w+)([^>]*)>/g)].slice(-12).map((m) => {
+      const cls = (m[2].match(/class="([^"]*)"/) || [])[1];
+      const attrs = [...m[2].matchAll(/\s([\w:-]+)=/g)].map((a) => a[1]).filter((a) => a !== "class");
+      return `<${m[1]}${cls ? ` class="${cls.slice(0, 90)}"` : ""}${attrs.length ? ` [${attrs.join(",")}]` : ""}>`;
+    });
+    out += ` Теги перед первой ссылкой на тему: ${tags.join(" ")}`;
+  }
+  return out;
 }
 
 function pageOf(url) {

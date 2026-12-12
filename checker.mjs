@@ -136,18 +136,30 @@ async function runOnce() {
       const candidates = g.sub.kind === "forum" && SKIP_PREFIXED ? fresh.filter((i) => !i.prefix) : fresh;
       const shown = kw.length ? candidates.filter((i) => matches(i, kw)) : candidates;
 
+      let cursor = fresh[fresh.length - 1].id;
       if (shown.length) {
-        try {
-          await send(mem.peer, formatReport(mem.sub, data.title, shown, origin));
-          report.sent++;
-          await sleep(400);
-        } catch (e) {
-          if (e.code === 917 || e.code === 945) drop.add(mem.peer); // бота убрали из беседы
-          else report.errors.push(`не удалось написать в беседу: ${e.message}`);
-          continue; // отметку не двигаем, попробуем снова
+        const out = buildMessages(g.sub, data.title, shown, origin);
+        let lastOkId = null;
+        let failed = false;
+        for (const m of out) {
+          try {
+            await send(mem.peer, m.text);
+            report.sent++;
+            lastOkId = m.upTo;
+            await sleep(350);
+          } catch (e) {
+            if (e.code === 917 || e.code === 945) drop.add(mem.peer); // бота убрали из беседы
+            else report.errors.push(`не удалось написать в беседу: ${e.message}`);
+            failed = true;
+            break;
+          }
+        }
+        if (failed) {
+          if (lastOkId === null) continue; // ничего не ушло: отметку не двигаем, попробуем снова
+          cursor = lastOkId; // часть ушла: двигаем только до последнего отправленного
         }
       }
-      updates.push({ peer: mem.peer, id, cursor: fresh[fresh.length - 1].id, title: data.title });
+      updates.push({ peer: mem.peer, id, cursor, title: data.title });
     }
   }
 
@@ -337,14 +349,9 @@ function parseThreads(html, origin) {
     item.prefix = "";
     const block = (chunk.match(/<div class="structItem-title">([\s\S]*?)<\/div>/) || [])[1] || "";
     const a = block.match(/<a href="([^"]*\/threads\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/);
-    if (a) {
-      item.title = clean(a[2]) || item.title;
-      try {
-        const u = new URL(decodeEntities(a[1]), origin);
-        u.hash = "";
-        item.link = u.href;
-      } catch {}
-    }
+    if (a) item.title = clean(a[2]) || item.title;
+    const created = chunk.match(/structItem-startDate[\s\S]*?<time[^>]*\btitle="([^"]*)"/);
+    item.created = created ? decodeEntities(created[1]) : "";
     const label = block.match(/<span class="label[^"]*"[^>]*>([\s\S]*?)<\/span>/);
     if (label) item.prefix = clean(label[1]);
     items.push(item);
@@ -396,26 +403,60 @@ function trunc(s, n) {
   return s.length > n ? s.slice(0, n - 1) + "…" : s;
 }
 
-function formatReport(sub, title, items, origin) {
-  const total = items.length;
-  const head =
-    sub.kind === "forum" ? `🆕 Новые темы в разделе «${title}»: ${total}` : `🔔 Новые сообщения в теме «${title}»: ${total}`;
-  const per = Math.max(200, Math.min(1500, Math.floor(2800 / total)));
-  const parts = [head, ""];
-  let used = head.length;
-  let shown = 0;
-  for (const it of items) {
-    const entry =
-      sub.kind === "forum"
-        ? `• ${it.prefix ? `[${it.prefix}] ` : ""}${it.title}\nАвтор: ${it.author}\n${it.link}`
-        : `• ${it.author}:\n${trunc(it.text || "(без текста, возможно только фото)", per)}\n${origin}/posts/${it.id}/`;
-    if (used + entry.length > 3800) break;
-    parts.push(entry, "");
-    used += entry.length + 1;
-    shown++;
+// ====================== Оформление сообщений ======================
+
+const MAX_MESSAGES_PER_CHECK = 6; // если новых больше, остальные придут одним списком
+
+function complaintText(it) {
+  const lines = [
+    "🚨 Поступила новая жалоба!",
+    "",
+    `📝 Тема: ${it.prefix ? `[${it.prefix}] ` : ""}${it.title}`,
+    `👤 Автор: ${it.author}`,
+  ];
+  if (it.created) lines.push(`🕐 Создана: ${it.created}`);
+  lines.push("", `🔗 Рассмотреть: ${it.link}`);
+  return lines.join("\n");
+}
+
+function postText(threadTitle, it, origin) {
+  return [
+    "💬 Новое сообщение в теме!",
+    "",
+    `📌 Тема: ${threadTitle}`,
+    `👤 Автор: ${it.author}`,
+    "",
+    `✉️ ${trunc(it.text || "(без текста, возможно, только фото)", 1200)}`,
+    "",
+    `🔗 Открыть: ${origin}/posts/${it.id}/`,
+  ].join("\n");
+}
+
+// Возвращает список сообщений; upTo: до какого id всё считается отправленным после этого сообщения
+function buildMessages(sub, title, items, origin) {
+  const single = items.slice(0, MAX_MESSAGES_PER_CHECK);
+  const rest = items.slice(MAX_MESSAGES_PER_CHECK);
+  const msgs = single.map((it) => ({
+    text: sub.kind === "forum" ? withSection(complaintText(it), title) : postText(title, it, origin),
+    upTo: it.id,
+  }));
+  if (rest.length) {
+    const lines = rest.slice(0, 12).map((it) =>
+      sub.kind === "forum" ? `• ${it.title} (${it.author})\n   ${it.link}` : `• ${it.author}: ${trunc((it.text || "").replace(/\s+/g, " "), 80)}\n   ${origin}/posts/${it.id}/`
+    );
+    const more = rest.length > 12 ? `\n…и ещё ${rest.length - 12}. Откройте: ${sub.url}` : "";
+    msgs.push({
+      text: `📋 И ещё ${sub.kind === "forum" ? "жалоб" : "сообщений"}: ${rest.length}\n\n${lines.join("\n")}${more}`,
+      upTo: rest[rest.length - 1].id,
+    });
   }
-  if (shown < total) parts.push(`…и ещё ${total - shown}. Откройте: ${sub.url}`);
-  return parts.join("\n").trim();
+  return msgs;
+}
+
+// Название раздела добавляем второй строкой после заголовка
+function withSection(text, title) {
+  const [head, ...tail] = text.split("\n");
+  return [head, "", `📂 Раздел: ${title}`, ...tail.slice(1)].join("\n");
 }
 
 // ====================== Запуск ======================

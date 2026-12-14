@@ -353,8 +353,11 @@ async function sendWithButton(send, vk, peer, message, link) {
 // Память на время одного запуска: защищает от повторов, если хранилище воркера обновилось с задержкой
 const memory = new Map();
 
-// Метка версии: после каждого нового коммита беседа один раз получает отчёт о запуске
-const RUN_FLAG = `!run:${(process.env.GITHUB_SHA || "local").slice(0, 7)}`;
+// Метка версии: после нового коммита или замены куки/USER_AGENT беседа один раз получает отчёт о запуске
+const RUN_FLAG = `!run:${createHash("sha1")
+  .update([process.env.GITHUB_SHA, process.env.GERSTLIX_COOKIE, process.env.USER_AGENT].join("|"))
+  .digest("hex")
+  .slice(0, 10)}`;
 
 export async function runGerstlix({ groups, send, vk, report, updates, drop }) {
   const warned = new Set();

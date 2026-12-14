@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { runGerstlix, closeGerstlix } from "./gerstlix.mjs";
 
 const API_VERSION = "5.199";
 const { WORKER_URL, API_KEY, VK_TOKEN } = process.env;
@@ -90,7 +91,12 @@ async function runOnce() {
   const drop = new Set();
   let n = 0;
 
+  // Подписки на leaders.gerstlix.com обрабатывает отдельный модуль
+  const glGroups = new Map([...groups].filter(([, g]) => g.sub.kind.startsWith("gl_")));
+  if (glGroups.size) await runGerstlix({ groups: glGroups, send, vk, report, updates, drop });
+
   for (const [id, g] of groups) {
+    if (glGroups.has(id)) continue;
     n++;
     const origin = new URL(g.sub.url).origin;
     let minCursor = null;
@@ -481,6 +487,7 @@ async function main() {
     }
   } finally {
     await closeBrowser();
+    await closeGerstlix();
   }
 }
 

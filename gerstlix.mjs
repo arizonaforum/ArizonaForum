@@ -353,7 +353,7 @@ const SOURCES = {
 // ====================== Отправка ======================
 
 async function sendWithButton(send, vk, peer, message, link) {
-  const keyboard = JSON.stringify({ inline: true, buttons: [[{ action: { type: "open_link", link, label: "👉 тык" } }]] });
+  const keyboard = JSON.stringify({ inline: true, buttons: [[{ action: { type: "open_link", link, label: "🔗 Открыть Gerstlix" } }]] });
   try {
     await vk("messages.send", {
       peer_id: peer,

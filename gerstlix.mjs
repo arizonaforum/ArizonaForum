@@ -79,7 +79,10 @@ async function browserGet(path) {
           });
           return { status: r.status, url: r.url, html: await r.text() };
         }, path);
-        if (![403, 503].includes(last.status) && !CHALLENGE.test(last.html.slice(0, 3000))) return last;
+        const blocked = [403, 503].includes(last.status) || CHALLENGE.test(last.html.slice(0, 3000));
+        // Заглушка без содержимого (скрипт защиты или переадресации): даём ей отработать
+        const stub = !/<table\b|<form\b|\$\.get\(/i.test(last.html);
+        if (!blocked && !stub) return last;
       }
     } catch (e) {
       lastError = e; // страница в этот момент перезагружалась
@@ -87,9 +90,14 @@ async function browserGet(path) {
     await tab.goto(ORIGIN + path, { waitUntil: "domcontentloaded", timeout: 30000 }).catch((e) => (lastError = e));
     for (let i = 0; i < 20 && CHALLENGE.test(await tab.title().catch(() => "Just a moment")); i++) await tab.waitForTimeout(1000);
     await tab.waitForLoadState("load", { timeout: 10000 }).catch(() => {});
+    await tab.waitForTimeout(3000);
+    if (/\/(login|auth|no-access)\b/i.test(tab.url())) return { status: 401, url: tab.url(), html: "" };
     // Увели на другой сайт (страница входа)
     if (/^https?:/.test(tab.url()) && !tab.url().startsWith(ORIGIN)) return { status: 401, url: tab.url(), html: "" };
   }
+  // Возможно, таблицу рисует скрипт: берём то, что видно во вкладке
+  const dom = await tab.content().catch(() => "");
+  if (/<table\b/i.test(dom)) return { status: 200, url: tab.url(), html: dom };
   if (last) return last;
   throw lastError || new Error("не удалось открыть страницу в браузере");
 }
@@ -115,7 +123,7 @@ async function plainGet(path) {
 async function get(path) {
   let r = useBrowser ? await browserGet(path) : await plainGet(path);
   // Защита от ботов: переключаемся на настоящий браузер
-  if (!useBrowser && process.env.USE_BROWSER === "1" && ([403, 503].includes(r.status) || CHALLENGE.test(r.html.slice(0, 3000)))) {
+  if (!useBrowser && process.env.USE_BROWSER === "1" && ([403, 503].includes(r.status) || CHALLENGE.test(r.html.slice(0, 3000)) || (/<script\b/i.test(r.html) && !/<table\b|<form\b|\$\.get\(/i.test(r.html)))) {
     useBrowser = true;
     r = await browserGet(path);
   }
@@ -206,8 +214,13 @@ async function loadTable(path) {
   const t = parseTable(endpoint ? await get(endpoint) : page);
   if (!t) {
     const count = (re) => (page.match(re) || []).length;
+    const title = text((page.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || "") || "нет";
+    const visible = text(page.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, " ").replace(/<title[\s\S]*?<\/title>/i, " "));
+    const script = text((page.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i) || [])[1] || "");
     throw new Error(
-      `${path}: таблица не найдена (table=${count(/<table/g)}, form=${count(/<form/g)}, card=${count(/class="card/g)}, ajax=${endpoint || "нет"}). Проверьте куки`
+      `${path}: таблица не найдена (table=${count(/<table/g)}, ajax=${endpoint || "нет"}).\n` +
+        `Заголовок: ${title.slice(0, 80)}; размер: ${page.length}; браузер: ${useBrowser ? "да" : "нет"}; куки: ${COOKIES.map((c) => c.name).join(", ")}\n` +
+        `Текст: ${visible.slice(0, 200) || "пусто"}\nСкрипт: ${script.slice(0, 200) || "нет"}`
     );
   }
   if (endpoint) endpoints.set(path, endpoint);

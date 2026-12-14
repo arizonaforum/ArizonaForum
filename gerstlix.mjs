@@ -14,8 +14,12 @@ const ORGS = (process.env.GERSTLIX_ORGS || "Федеральная тюрьма 
 
 const MAX_PER_CHECK = 8; // остальные придут при следующей проверке
 
+// ТЕСТ: присылать и рассмотренные заявки (с пометкой). После теста поставьте false
+const TEST_MODE = true;
+const TEST_LIMIT = 3; // сколько последних записей каждого раздела прислать при тесте
+
 // Как часто заходить на gerstlix (минуты). Форум проверяется как раньше
-const INTERVAL_MIN = Math.max(1, Number(process.env.GERSTLIX_INTERVAL) || 15);
+const INTERVAL_MIN = Math.max(1, Number(process.env.GERSTLIX_INTERVAL) || 1); // ТЕСТ: после теста верните 15
 const MAX_SEEN = 3000;
 const REVIEWED = /одобрен|отказан|отклон[её]н|принят|^(?!не\s).*проверено/i; // уже рассмотренные не присылаем
 
@@ -294,7 +298,7 @@ const SOURCES = {
     name: "анти-блат",
     async message(row, h) {
       const org = orgOf(row, h);
-      if (!org || isReviewed(row, h)) return null;
+      if (!org || (!TEST_MODE && isReviewed(row, h))) return null;
       const proof = row.cells[column(h, /док/i)];
       return [
         "🚨 Поступила новая заявка на анти-блат. 🚨",
@@ -313,7 +317,7 @@ const SOURCES = {
     name: "проверка мемберса",
     async message(row, h) {
       const org = orgOf(row, h);
-      if (!org || isReviewed(row, h)) return null;
+      if (!org || (!TEST_MODE && isReviewed(row, h))) return null;
       const iCount = column(h, /мемберс|количеств|кол-?во|онлайн|человек/i);
       const iDay = column(h, /день/i, /^дата/i);
       const iProof = column(h, /док|скрин|ссылк/i);
@@ -340,7 +344,7 @@ const SOURCES = {
     async message(row, h) {
       const nick = cell(row, column(h, /ник/i));
       const who = (await loadRoster()).get(norm(nick));
-      if (!who || isReviewed(row, h)) return null;
+      if (!who || (!TEST_MODE && isReviewed(row, h))) return null;
       return [
         "💤 Поступила новая заявка на неактив!",
         "",
@@ -434,6 +438,11 @@ export async function runGerstlix({ groups, send, vk, report, updates, drop }) {
           for (const k of seen) if (k.startsWith("!run:")) seen.delete(k);
           seen.add(RUN_FLAG);
           if (authFailed) seen.add("!auth"); // об этом уже сообщили
+          // ТЕСТ: забываем старые записи, чтобы прислать последние ещё раз
+          if (TEST_MODE && !failure) {
+            for (const k of seen) if (!k.startsWith("!")) seen.delete(k);
+            seen.add("!init");
+          }
         }
 
         if (failure && !authFailed) {
@@ -453,14 +462,22 @@ export async function runGerstlix({ groups, send, vk, report, updates, drop }) {
           seen.delete("!auth");
         } else {
           seen.delete("!auth");
-          const rows = [...table.rows].sort((a, b) => (a.id || 0) - (b.id || 0));
+          // В тесте начинаем с новых записей
+          const rows = [...table.rows].sort((a, b) => (TEST_MODE ? (b.id || 0) - (a.id || 0) : (a.id || 0) - (b.id || 0)));
           let sent = 0;
           for (const row of rows) {
             const key = rowKey(row, table.headers);
             if (seen.has(key)) continue;
-            const msg = await source.message(row, table.headers);
+            let msg = await source.message(row, table.headers);
+            if (msg && TEST_MODE && isReviewed(row, table.headers)) {
+              msg += `\n\n☑️ УЖЕ РАССМОТРЕНО: ${cell(row, column(table.headers, /статус/i))}`;
+            }
             const kw = mem.sub.kw || [];
             if (msg && (!kw.length || kw.some((k) => norm(msg).includes(norm(k))))) {
+              if (TEST_MODE && sent >= TEST_LIMIT) {
+                seen.add(key); // остальную историю не присылаем
+                continue;
+              }
               if (sent >= MAX_PER_CHECK) break;
               await sendWithButton(send, vk, mem.peer, msg, ORIGIN + source.path);
               sent++;

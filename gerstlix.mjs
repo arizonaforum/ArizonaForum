@@ -65,12 +65,33 @@ async function browserGet(path) {
     await context.addCookies(COOKIES.map((c) => ({ ...c, url: ORIGIN })));
     tab = await context.newPage();
   }
-  const res = await tab.goto(ORIGIN + path, { waitUntil: "domcontentloaded", timeout: 30000 });
-  for (let i = 0; i < 20 && CHALLENGE.test(await tab.title().catch(() => "")); i++) await tab.waitForTimeout(1000);
-  const challenged = res && res.status() >= 400;
-  // После проверки браузера берём HTML ещё раз, уже без заглушки
-  const again = challenged ? await tab.goto(ORIGIN + path, { waitUntil: "domcontentloaded" }) : res;
-  return { status: again.status(), url: tab.url(), html: await again.text() };
+  // Страница с проверкой браузера сама перезагружается, поэтому ответ навигации читать нельзя.
+  // Берём HTML отдельным запросом изнутри вкладки, а переходим на страницу только чтобы пройти проверку.
+  let last = null;
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      if (tab.url().startsWith(ORIGIN)) {
+        last = await tab.evaluate(async (p) => {
+          const r = await fetch(p, {
+            credentials: "include",
+            headers: p.startsWith("/tables/") ? { "X-Requested-With": "XMLHttpRequest" } : {},
+          });
+          return { status: r.status, url: r.url, html: await r.text() };
+        }, path);
+        if (![403, 503].includes(last.status) && !CHALLENGE.test(last.html.slice(0, 3000))) return last;
+      }
+    } catch (e) {
+      lastError = e; // страница в этот момент перезагружалась
+    }
+    await tab.goto(ORIGIN + path, { waitUntil: "domcontentloaded", timeout: 30000 }).catch((e) => (lastError = e));
+    for (let i = 0; i < 20 && CHALLENGE.test(await tab.title().catch(() => "Just a moment")); i++) await tab.waitForTimeout(1000);
+    await tab.waitForLoadState("load", { timeout: 10000 }).catch(() => {});
+    // Увели на другой сайт (страница входа)
+    if (/^https?:/.test(tab.url()) && !tab.url().startsWith(ORIGIN)) return { status: 401, url: tab.url(), html: "" };
+  }
+  if (last) return last;
+  throw lastError || new Error("не удалось открыть страницу в браузере");
 }
 
 export async function closeGerstlix() {

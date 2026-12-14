@@ -319,6 +319,9 @@ async function sendWithButton(send, vk, peer, message, link) {
 // Память на время одного запуска: защищает от повторов, если хранилище воркера обновилось с задержкой
 const memory = new Map();
 
+// Метка версии: после каждого нового коммита беседа один раз получает отчёт о запуске
+const RUN_FLAG = `!run:${(process.env.GITHUB_SHA || "local").slice(0, 7)}`;
+
 export async function runGerstlix({ groups, send, vk, report, updates, drop }) {
   const warned = new Set();
 
@@ -328,6 +331,7 @@ export async function runGerstlix({ groups, send, vk, report, updates, drop }) {
 
     let table = null;
     let authFailed = false;
+    let failure = "";
     try {
       if (!COOKIES.length) throw new AuthError("не задан секрет GERSTLIX_COOKIE");
       table = await loadTable(source.path);
@@ -335,8 +339,8 @@ export async function runGerstlix({ groups, send, vk, report, updates, drop }) {
       report.checked++;
     } catch (e) {
       authFailed = e instanceof AuthError;
+      failure = e.message;
       report.errors.push(`gerstlix, ${source.name}: ${e.message}`);
-      if (!authFailed) continue;
     }
 
     for (const mem of g.members) {
@@ -347,7 +351,21 @@ export async function runGerstlix({ groups, send, vk, report, updates, drop }) {
       const before = [...seen].join();
 
       try {
-        if (authFailed) {
+        if (!seen.has(RUN_FLAG)) {
+          await send(
+            mem.peer,
+            failure
+              ? `⚠️ Бот запустился, но gerstlix, ${source.name} не работает: ${failure}`
+              : `✅ Бот успешно запустился. gerstlix, ${source.name}: подключено, записей на сайте: ${table.rows.length}.`
+          );
+          for (const k of seen) if (k.startsWith("!run:")) seen.delete(k);
+          seen.add(RUN_FLAG);
+          if (authFailed) seen.add("!auth"); // об этом уже сообщили
+        }
+
+        if (failure && !authFailed) {
+          // временная ошибка сайта: попробуем при следующей проверке
+        } else if (authFailed) {
           if (!seen.has("!auth")) {
             if (!warned.has(mem.peer)) {
               await send(mem.peer, "⚠️ Не могу войти на leaders.gerstlix.com: куки не заданы или устарели. Обновите секрет GERSTLIX_COOKIE на GitHub.");
@@ -357,7 +375,6 @@ export async function runGerstlix({ groups, send, vk, report, updates, drop }) {
           }
         } else if (!seen.has("!init")) {
           // Первый раз: запоминаем всё, что уже есть, и сообщаем, что связь работает
-          await send(mem.peer, `✅ gerstlix, ${source.name}: подключено. Записей на сайте сейчас: ${table.rows.length}. Буду присылать только новые.`);
           table.rows.forEach((r) => seen.add(rowKey(r, table.headers)));
           seen.add("!init");
           seen.delete("!auth");

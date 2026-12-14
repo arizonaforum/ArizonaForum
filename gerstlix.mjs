@@ -14,7 +14,7 @@ const ORGS = (process.env.GERSTLIX_ORGS || "Федеральная тюрьма 
 
 const MAX_PER_CHECK = 8; // остальные придут при следующей проверке (через минуту)
 const MAX_SEEN = 3000;
-const REVIEWED = /одобрен|отказан|отклон[её]н|принят/i; // уже рассмотренные не присылаем
+const REVIEWED = /одобрен|отказан|отклон[её]н|принят|^(?!не\s).*проверено/i; // уже рассмотренные не присылаем
 
 const UA =
   process.env.USER_AGENT ||
@@ -158,6 +158,22 @@ const absolute = (link) => {
   }
 };
 
+// Ссылка из ячейки: обычная, картинка или спрятанная в кнопке (data-атрибут, onclick)
+function findLink(h) {
+  const patterns = [
+    /<a\b[^>]*\bhref\s*=\s*["'](?!javascript|#)([^"']+)["']/i,
+    /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/i,
+    /(https?:\/\/[^\s"'<>()\\]+?)(?=&quot;|&#0?39;|[\s"'<>()\\])/i,
+    /\bdata-[\w-]*(?:src|url|href|link|image|img|proof|screen|file)[\w-]*\s*=\s*["']([^"']*[/.][^"']*)["']/i,
+    /\bonclick\s*=\s*["'][^>]*?(?:'|&#0?39;|&quot;)(\/?[^'"&<>]+(?:\/[^'"&<>]*|\.(?:png|jpe?g|webp|gif)))(?:'|&#0?39;|&quot;)/i,
+  ];
+  for (const p of patterns) {
+    const m = h.match(p);
+    if (m) return m[1];
+  }
+  return "";
+}
+
 // Возвращает { headers, rows } или null, если таблицы с заголовками нет
 export function parseTable(html) {
   const clean = html.replace(/<!--[\s\S]*?-->/g, "").replace(/<script\b[\s\S]*?<\/script>/gi, "");
@@ -171,9 +187,9 @@ export function parseTable(html) {
     const raw = [...tr.matchAll(/<td\b[^>]*>([\s\S]*?)(?=<\/td>)/gi)].map((m) => m[1]);
     if (raw.length < 3) continue; // пустая таблица («нет записей»)
     const cells = raw.map((h) => {
-      const link = (h.match(/<a\b[^>]*\bhref="(?!javascript|#)([^"]+)"/i) || h.match(/<img\b[^>]*\bsrc="([^"]+)"/i) || [])[1];
+      const link = findLink(h);
       const isMenu = /dropdown-menu/.test(h);
-      return { text: isMenu ? "" : text(h), link: link && !isMenu ? absolute(link) : "" };
+      return { text: isMenu ? "" : text(h), link: link && !isMenu ? absolute(link) : "", html: h };
     });
     const id = (tr.match(/(?:accept|decline)\w*\(\s*['"]?(\d+)/i) || tr.match(/\/edit-[\w-]+\/\?id=(\d+)/i) || [])[1];
     rows.push({ cells, id: id ? Number(id) : null });
@@ -251,6 +267,8 @@ async function loadRoster() {
 
 // ====================== Три проверки ======================
 
+const proofText = (proof) => (proof && (proof.link || (/^открыть$/i.test(proof.text) ? "по кнопке ниже, на сайте" : proof.text))) || "нет";
+
 function orgOf(row, headers) {
   const i = column(headers, /фракц|организац/i);
   const candidates = i > -1 ? [cell(row, i)] : row.cells.map((c) => c.text);
@@ -282,7 +300,7 @@ const SOURCES = {
         `👤 Ник повышаемого: ${cell(row, column(h, /^ник/i)) || "не указан"}`,
         `⭐ Ранг: ${cell(row, column(h, /ранг/i)) || "не указан"}`,
         `📝 Причина: ${cell(row, column(h, /причин/i)) || "не указана"}`,
-        `📎 Доказательства: ${(proof && (proof.link || proof.text)) || "нет"}`,
+        `📎 Доказательства: ${proofText(proof)}`,
       ].join("\n");
     },
   },
@@ -306,7 +324,9 @@ const SOURCES = {
           if (name && !/^#$|фракц|организац|статус|док|скрин|ссылк/i.test(name) && cell(row, i)) lines.push(`▫️ ${name}: ${cell(row, i)}`);
         });
       }
-      lines.push(`📎 Доказательство: ${(proof && (proof.link || proof.text)) || "нет"}`);
+      lines.push(`📎 Доказательство: ${proofText(proof)}`);
+      // Временно: показываем разметку кнопки, чтобы понять, где сайт прячет ссылку
+      if (proof && !proof.link && proof.html) lines.push(`🔧 ${proof.html.replace(/\s+/g, " ").trim().slice(0, 500)}`);
       return lines.join("\n");
     },
   },

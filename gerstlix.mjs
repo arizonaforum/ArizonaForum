@@ -12,7 +12,10 @@ const ORGS = (process.env.GERSTLIX_ORGS || "Федеральная тюрьма 
   .map((s) => s.trim())
   .filter(Boolean);
 
-const MAX_PER_CHECK = 8; // остальные придут при следующей проверке (через минуту)
+const MAX_PER_CHECK = 8; // остальные придут при следующей проверке
+
+// Как часто заходить на gerstlix (минуты). Форум проверяется как раньше
+const INTERVAL_MIN = Math.max(1, Number(process.env.GERSTLIX_INTERVAL) || 15);
 const MAX_SEEN = 3000;
 const REVIEWED = /одобрен|отказан|отклон[её]н|принят|^(?!не\s).*проверено/i; // уже рассмотренные не присылаем
 
@@ -386,6 +389,16 @@ export async function runGerstlix({ groups, send, vk, report, updates, drop }) {
     const source = SOURCES[kind];
     if (!source) continue;
 
+    // Заходим на сайт, только если в этом 15-минутном окне ещё не проверяли (или вышла новая версия)
+    const slot = `!t:${Math.floor(Date.now() / (INTERVAL_MIN * 60 * 1000))}`;
+    const due = g.members.filter((mem) => {
+      const memKey = `${mem.peer}:${kind}`;
+      if (mem.sub.seen === null) memory.delete(memKey);
+      const done = [...(mem.sub.seen || []), ...(memory.get(memKey) || [])];
+      return !done.includes(slot) || !done.includes(RUN_FLAG);
+    });
+    if (!due.length) continue;
+
     let table = null;
     let authFailed = false;
     let failure = "";
@@ -400,12 +413,15 @@ export async function runGerstlix({ groups, send, vk, report, updates, drop }) {
       report.errors.push(`gerstlix, ${source.name}: ${e.message}`);
     }
 
-    for (const mem of g.members) {
+    for (const mem of due) {
       const memKey = `${mem.peer}:${kind}`;
       // Если беседу только что подписали заново (seen пуст), память этого запуска сбрасываем
       if (mem.sub.seen === null) memory.delete(memKey);
       const seen = new Set([...(mem.sub.seen || []), ...(memory.get(memKey) || [])]);
       const before = [...seen].join();
+      // Отмечаем время проверки, даже если она не удалась, чтобы не долбить сайт каждую минуту
+      for (const k of seen) if (k.startsWith("!t:")) seen.delete(k);
+      seen.add(slot);
 
       try {
         if (!seen.has(RUN_FLAG)) {

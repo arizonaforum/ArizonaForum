@@ -15,11 +15,11 @@ const ORGS = (process.env.GERSTLIX_ORGS || "Федеральная тюрьма 
 const MAX_PER_CHECK = 8; // остальные придут при следующей проверке
 
 // ТЕСТ: присылать и рассмотренные заявки (с пометкой). После теста поставьте false
-const TEST_MODE = true;
+const TEST_MODE = false;
 const TEST_LIMIT = 3; // сколько последних записей каждого раздела прислать при тесте
 
 // Как часто заходить на gerstlix (минуты). Форум проверяется как раньше
-const INTERVAL_MIN = Math.max(1, Number(process.env.GERSTLIX_INTERVAL) || 1); // ТЕСТ: после теста верните 15
+const INTERVAL_MIN = Math.max(1, Number(process.env.GERSTLIX_INTERVAL) || 15);
 const MAX_SEEN = 3000;
 const REVIEWED = /одобрен|отказан|отклон[её]н|принят|^(?!не\s).*проверено/i; // уже рассмотренные не присылаем
 

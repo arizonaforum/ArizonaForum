@@ -30,3 +30,4 @@ jobs:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           FORUM_COOKIE: ${{ secrets.FORUM_COOKIE }}
           USER_AGENT: ${{ secrets.USER_AGENT }}
+          GERSTLIX_COOKIE: ${{ secrets.GERSTLIX_COOKIE }}

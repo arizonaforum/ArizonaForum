@@ -340,6 +340,30 @@ function pageInfo(r) {
   return out;
 }
 
+// Время из тега <time>: data-timestamp, data-time (секунды) или datetime (ISO)
+function timeOfTag(tag) {
+  const sec = (tag.match(/\bdata-timestamp="(\d{9,})"/) || tag.match(/\bdata-time="(\d{9,})"/) || [])[1];
+  if (sec) return Number(sec) * 1000;
+  const iso = (tag.match(/\bdatetime="([^"]+)"/) || [])[1];
+  const ms = iso ? Date.parse(iso.replace(/([+-]\d{2})(\d{2})$/, "$1:$2")) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+// Время самого сообщения. В начале сообщения стоит блок автора с датой регистрации,
+// поэтому первый тег <time> брать нельзя: ищем тот, что в ссылке на сообщение, потом в шапке
+function postTime(chunk, id) {
+  const own = chunk.match(new RegExp(`<a[^>]+href="[^"]*post-${id}[^"]*"[^>]*>\\s*(<time\\b[^>]*>)`, "i"));
+  if (own && timeOfTag(own[1])) return timeOfTag(own[1]);
+  const head = chunk.indexOf("message-attribution");
+  if (head > -1) {
+    const t = chunk.slice(head).match(/<time\b[^>]*>/i);
+    if (t && timeOfTag(t[0])) return timeOfTag(t[0]);
+  }
+  // Запасной вариант: самое позднее время в сообщении (дата регистрации всегда старше)
+  const all = [...chunk.matchAll(/<time\b[^>]*>/gi)].map((m) => timeOfTag(m[0])).filter((t) => t && t <= Date.now() + 5 * 60 * 1000);
+  return all.length ? Math.max(...all) : null;
+}
+
 // Номер последней страницы из навигации темы (кнопки 1 2 3 ... 20)
 function maxPage(html) {
   const nav = (html.match(/<(?:div|nav)[^>]*class="[^"]*\bpageNav\b[^"]*"[\s\S]*?<\/(?:div|nav)>\s*<\/(?:div|nav)>|<ul[^>]*class="[^"]*pageNav-main[^"]*"[\s\S]*?<\/ul>/i) || [])[0] || "";
@@ -371,8 +395,9 @@ function parsePosts(html, minId) {
   for (let i = 0; i < starts.length; i++) {
     const s = starts[i];
     const post = { id: s.id };
-    const stamp = html.slice(s.index, s.index + 6000).match(/<time[^>]*\bdata-timestamp="(\d+)"/);
-    if (stamp) post.time = Number(stamp[1]) * 1000;
+    const end = html.indexOf("</article>", s.index);
+    const time = postTime(html.slice(s.index, end > -1 ? end : s.index + 30000), s.id);
+    if (time) post.time = time;
     // Текст разбираем у новых сообщений и у последнего на странице (он нужен для режима 2)
     if (minId === null || minId === undefined || s.id > minId || i === starts.length - 1) {
       post.author = decodeEntities((s.tag.match(/data-author="([^"]*)"/) || [])[1] || "неизвестно");
@@ -549,7 +574,7 @@ function withSection(text, title) {
 
 // ====================== Запуск ======================
 
-export { runOnce, closeBrowser };
+export { runOnce, closeBrowser, parsePosts };
 
 async function main() {
   for (const k of ["WORKER_URL", "API_KEY", "VK_TOKEN"]) {

@@ -92,7 +92,8 @@ async function sendButton(peer, message, link, label) {
 
 // ====================== Проверка ======================
 
-const DEFAULT_STALE_MS = 18 * 60 * 60 * 1000; // режим 2 по умолчанию
+const DEFAULT_STALE_MS = 18 * 60 * 60 * 1000; // режим 2 по умолчанию: предупредить через 18 часов
+const DEADLINE_MS = 24 * 60 * 60 * 1000; // из скольких часов считаем просрочку
 
 async function runOnce() {
   const state = await workerCall("/api/state");
@@ -490,10 +491,10 @@ function fmtDuration(ms) {
 
 function staleText(title, last, limit, origin) {
   return [
-    "⏰ В теме давно нет новых сообщений!",
+    "⏳ ПРОСРОЧКА",
+    `Сообщение находится без проверки уже ${fmtDuration(Date.now() - last.time)}`,
     "",
     `📌 Тема: ${title}`,
-    `🕐 Последнее сообщение: ${fmtDuration(Date.now() - last.time)} назад (порог: ${fmtDuration(limit)})`,
     `👤 Автор: ${last.author || "неизвестно"}`,
     "",
     `✉️ ${trunc(last.text || "(без текста, возможно, только фото)", 500)}`,

@@ -143,7 +143,7 @@ async function runOnce() {
         const last = data.items[data.items.length - 1];
         const done = mem.cursor || 0; // id последнего сообщения, о котором уже предупредили
         if (!last.time) {
-          report.errors.push(`ссылка №${n}: не удалось определить время последнего сообщения`);
+          report.errors.push(`ссылка №${n}: не удалось определить время последнего сообщения. ${(last.debug || "").replace(/\s+/g, " ").slice(0, 1500)}`);
           continue;
         }
         const limit = Number(mem.sub.staleMs) || DEFAULT_STALE_MS;
@@ -340,7 +340,7 @@ function pageInfo(r) {
   return out;
 }
 
-// Время из тега <time>: data-timestamp, data-time (секунды) или datetime (ISO)
+// Время из тега: data-timestamp, data-time (секунды) или datetime (ISO). Тег может быть любым (<time>, <span>…)
 function timeOfTag(tag) {
   const sec = (tag.match(/\bdata-timestamp="(\d{9,})"/) || tag.match(/\bdata-time="(\d{9,})"/) || [])[1];
   if (sec) return Number(sec) * 1000;
@@ -349,19 +349,33 @@ function timeOfTag(tag) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+const DATE_TAG = /<[a-z][a-z0-9]*\b[^>]*\b(?:data-timestamp|data-time|datetime)="[^"]*"[^>]*>/gi;
+
 // Время самого сообщения. В начале сообщения стоит блок автора с датой регистрации,
-// поэтому первый тег <time> брать нельзя: ищем тот, что в ссылке на сообщение, потом в шапке
+// поэтому первую дату брать нельзя: ищем ту, что в ссылке на сообщение, потом в шапке
 function postTime(chunk, id) {
-  const own = chunk.match(new RegExp(`<a[^>]+href="[^"]*post-${id}[^"]*"[^>]*>\\s*(<time\\b[^>]*>)`, "i"));
+  const own = chunk.match(new RegExp(`<a[^>]+href="[^"]*post-${id}[^"]*"[^>]*>\\s*(<[a-z][a-z0-9]*\\b[^>]*>)`, "i"));
   if (own && timeOfTag(own[1])) return timeOfTag(own[1]);
   const head = chunk.indexOf("message-attribution");
   if (head > -1) {
-    const t = chunk.slice(head).match(/<time\b[^>]*>/i);
+    const t = chunk.slice(head).match(DATE_TAG);
     if (t && timeOfTag(t[0])) return timeOfTag(t[0]);
   }
-  // Запасной вариант: самое позднее время в сообщении (дата регистрации всегда старше)
-  const all = [...chunk.matchAll(/<time\b[^>]*>/gi)].map((m) => timeOfTag(m[0])).filter((t) => t && t <= Date.now() + 5 * 60 * 1000);
+  // Запасной вариант: самая поздняя дата в основной части сообщения (без блока автора с датой регистрации).
+  // Если границу блока автора найти нельзя, лучше промолчать, чем принять дату регистрации за время сообщения
+  const main = chunk.search(/message-cell--main|class="message-main|message-content/);
+  if (main === -1) return null;
+  const all = [...chunk.slice(main).matchAll(DATE_TAG)].map((m) => timeOfTag(m[0])).filter((t) => t && t <= Date.now() + 5 * 60 * 1000);
   return all.length ? Math.max(...all) : null;
+}
+
+// Для диагностики: как выглядит шапка сообщения, если время найти не удалось (текст сообщения не показываем)
+function debugHead(chunk) {
+  const body = chunk.replace(/<div class="bbWrapper"[\s\S]*?<div[^>]*js-selectToQuoteEnd/i, "<bbWrapper/>");
+  const tags = [...body.matchAll(/<[a-z][^>]*\b(?:time|date|stamp|ago)[^>]*>/gi)].slice(0, 6).map((m) => m[0].slice(0, 200));
+  const rel = [...body.matchAll(/[^<>]{0,50}(?:назад|только что|Сегодня|Вчера)[^<>]{0,30}/gi)].slice(0, 3).map((m) => m[0].trim());
+  const attribution = body.indexOf("message-attribution") > -1 ? "есть" : "нет";
+  return `теги с датой: ${tags.join(" ") || "нет"}; текст: ${rel.join(" / ") || "нет"}; message-attribution: ${attribution}`;
 }
 
 // Номер последней страницы из навигации темы (кнопки 1 2 3 ... 20)
@@ -398,6 +412,7 @@ function parsePosts(html, minId) {
     const end = html.indexOf("</article>", s.index);
     const time = postTime(html.slice(s.index, end > -1 ? end : s.index + 30000), s.id);
     if (time) post.time = time;
+    else if (i === starts.length - 1) post.debug = debugHead(html.slice(s.index, end > -1 ? end : s.index + 30000));
     // Текст разбираем у новых сообщений и у последнего на странице (он нужен для режима 2)
     if (minId === null || minId === undefined || s.id > minId || i === starts.length - 1) {
       post.author = decodeEntities((s.tag.match(/data-author="([^"]*)"/) || [])[1] || "неизвестно");

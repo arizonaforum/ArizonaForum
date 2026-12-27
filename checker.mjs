@@ -71,7 +71,28 @@ const send = (peer, message) =>
     disable_mentions: 1,
   });
 
+// Сообщение с кнопкой-ссылкой. Если в сообществе выключены кнопки, шлём обычным текстом (ссылка есть и в тексте)
+async function sendButton(peer, message, link, label) {
+  if (!link) return send(peer, message);
+  const keyboard = JSON.stringify({ inline: true, buttons: [[{ action: { type: "open_link", link, label: label.slice(0, 40) } }]] });
+  try {
+    return await vk("messages.send", {
+      peer_id: peer,
+      random_id: Math.floor(Math.random() * 2147483647),
+      message: String(message).slice(0, 4000),
+      keyboard,
+      dont_parse_links: 1,
+      disable_mentions: 1,
+    });
+  } catch (e) {
+    if (e.code !== 911 && e.code !== 912) throw e;
+    return send(peer, message);
+  }
+}
+
 // ====================== Проверка ======================
+
+const DEFAULT_STALE_MS = 18 * 60 * 60 * 1000; // режим 2 по умолчанию
 
 async function runOnce() {
   const state = await workerCall("/api/state");
@@ -101,6 +122,7 @@ async function runOnce() {
     const origin = new URL(g.sub.url).origin;
     let minCursor = null;
     for (const m of g.members) {
+      if (g.sub.kind === "thread" && m.sub.mode === 2) continue; // режим 2 смотрит только на последнее сообщение
       if (m.cursor !== null && (minCursor === null || m.cursor < minCursor)) minCursor = m.cursor;
     }
 
@@ -115,6 +137,31 @@ async function runOnce() {
     const latest = data.items[data.items.length - 1].id;
 
     for (const mem of g.members) {
+      // Режим 2 (только темы): предупредить, если в теме давно нет новых сообщений
+      if (g.sub.kind === "thread" && mem.sub.mode === 2) {
+        const last = data.items[data.items.length - 1];
+        const done = mem.cursor || 0; // id последнего сообщения, о котором уже предупредили
+        if (!last.time) {
+          report.errors.push(`ссылка №${n}: не удалось определить время последнего сообщения`);
+          continue;
+        }
+        const limit = Number(mem.sub.staleMs) || DEFAULT_STALE_MS;
+        if (Date.now() - last.time <= limit || last.id === done) {
+          if (data.title && data.title !== mem.sub.title) updates.push({ peer: mem.peer, id, cursor: done, title: data.title });
+          continue;
+        }
+        try {
+          await sendButton(mem.peer, staleText(data.title, last, limit, origin), `${origin}/posts/${last.id}/`, "🔗 Открыть тему");
+          report.sent++;
+        } catch (e) {
+          if (e.code === 917 || e.code === 945) drop.add(mem.peer);
+          else report.errors.push(`не удалось написать в беседу: ${e.message}`);
+          continue;
+        }
+        updates.push({ peer: mem.peer, id, cursor: last.id, title: data.title });
+        continue;
+      }
+
       // Первый раз: просто запоминаем, что уже есть, ничего не отправляем
       if (mem.cursor === null) {
         updates.push({ peer: mem.peer, id, cursor: latest, title: data.title });
@@ -137,7 +184,7 @@ async function runOnce() {
         let failed = false;
         for (const m of out) {
           try {
-            await send(mem.peer, m.text);
+            await sendButton(mem.peer, m.text, m.link, m.label);
             report.sent++;
             lastOkId = m.upTo;
             await sleep(350);
@@ -235,8 +282,14 @@ async function getHtmlBrowser(url) {
 }
 
 async function readThread(base, minCursor) {
-  const first = await getHtml(`${base}/page-9999`); // XenForo перекидывает на последнюю страницу
+  let first = await getHtml(`${base}/page-9999`); // XenForo перекидывает на последнюю страницу
   let page = pageOf(first.url);
+  // Подстраховка: если нас не перекинуло, берём номер последней страницы из навигации (1 2 3 ... 20)
+  const lastPage = maxPage(first.html);
+  if (lastPage > page && lastPage < 9999) {
+    first = await getHtml(`${base}/page-${lastPage}`);
+    page = Math.max(pageOf(first.url), lastPage);
+  }
   let items = parsePosts(first.html, minCursor);
   if (!items.length) throw new Error("сообщения не найдены (защита форума, нужен вход или неверная ссылка). " + pageInfo(first));
   const title = parseTitle(first.html);
@@ -286,6 +339,14 @@ function pageInfo(r) {
   return out;
 }
 
+// Номер последней страницы из навигации темы (кнопки 1 2 3 ... 20)
+function maxPage(html) {
+  const nav = (html.match(/<(?:div|nav)[^>]*class="[^"]*\bpageNav\b[^"]*"[\s\S]*?<\/(?:div|nav)>\s*<\/(?:div|nav)>|<ul[^>]*class="[^"]*pageNav-main[^"]*"[\s\S]*?<\/ul>/i) || [])[0] || "";
+  let max = 1;
+  for (const m of nav.matchAll(/\/page-(\d+)/g)) max = Math.max(max, Number(m[1]));
+  return max;
+}
+
 function pageOf(url) {
   const m = url.match(/\/page-(\d+)/);
   return m ? Number(m[1]) : 1;
@@ -309,7 +370,10 @@ function parsePosts(html, minId) {
   for (let i = 0; i < starts.length; i++) {
     const s = starts[i];
     const post = { id: s.id };
-    if (minId === null || minId === undefined || s.id > minId) {
+    const stamp = html.slice(s.index, s.index + 6000).match(/<time[^>]*\bdata-timestamp="(\d+)"/);
+    if (stamp) post.time = Number(stamp[1]) * 1000;
+    // Текст разбираем у новых сообщений и у последнего на странице (он нужен для режима 2)
+    if (minId === null || minId === undefined || s.id > minId || i === starts.length - 1) {
       post.author = decodeEntities((s.tag.match(/data-author="([^"]*)"/) || [])[1] || "неизвестно");
       post.text = "";
       const chunk = html.slice(s.index, i + 1 < starts.length ? starts[i + 1].index : html.length);
@@ -413,6 +477,31 @@ function complaintText(it) {
   return lines.join("\n");
 }
 
+// 18 ч 5 мин, 2 дн 3 ч, 40 мин
+function fmtDuration(ms) {
+  const m = Math.max(1, Math.round(ms / 60000));
+  const d = Math.floor(m / 1440);
+  const h = Math.floor((m % 1440) / 60);
+  const min = m % 60;
+  if (d) return `${d} дн${h ? ` ${h} ч` : ""}`;
+  if (h) return `${h} ч${min ? ` ${min} мин` : ""}`;
+  return `${min} мин`;
+}
+
+function staleText(title, last, limit, origin) {
+  return [
+    "⏰ В теме давно нет новых сообщений!",
+    "",
+    `📌 Тема: ${title}`,
+    `🕐 Последнее сообщение: ${fmtDuration(Date.now() - last.time)} назад (порог: ${fmtDuration(limit)})`,
+    `👤 Автор: ${last.author || "неизвестно"}`,
+    "",
+    `✉️ ${trunc(last.text || "(без текста, возможно, только фото)", 500)}`,
+    "",
+    `🔗 Открыть: ${origin}/posts/${last.id}/`,
+  ].join("\n");
+}
+
 function postText(threadTitle, it, origin) {
   return [
     "💬 Новое сообщение в теме!",
@@ -433,6 +522,8 @@ function buildMessages(sub, title, items, origin) {
   const msgs = single.map((it) => ({
     text: sub.kind === "forum" ? withSection(complaintText(it), title) : postText(title, it, origin),
     upTo: it.id,
+    link: sub.kind === "forum" ? it.link : `${origin}/posts/${it.id}/`,
+    label: sub.kind === "forum" ? "📝 Рассмотреть жалобу" : "💬 Открыть сообщение",
   }));
   if (rest.length) {
     const lines = rest.slice(0, 12).map((it) =>
@@ -442,6 +533,8 @@ function buildMessages(sub, title, items, origin) {
     msgs.push({
       text: `📋 И ещё ${sub.kind === "forum" ? "жалоб" : "сообщений"}: ${rest.length}\n\n${lines.join("\n")}${more}`,
       upTo: rest[rest.length - 1].id,
+      link: sub.url,
+      label: sub.kind === "forum" ? "📂 Открыть раздел" : "🔗 Открыть тему",
     });
   }
   return msgs;

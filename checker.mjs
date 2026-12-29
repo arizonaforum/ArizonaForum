@@ -71,12 +71,51 @@ const send = (peer, message) =>
     disable_mentions: 1,
   });
 
-// Сообщение с кнопкой-ссылкой. Если в сообществе выключены кнопки, шлём обычным текстом (ссылка есть и в тексте)
-async function sendButton(peer, message, link, label) {
-  if (!link) return send(peer, message);
-  const keyboard = JSON.stringify({ inline: true, buttons: [[{ action: { type: "open_link", link, label: label.slice(0, 40) } }]] });
+// Отправка одному получателю через peer_ids: так ВК возвращает conversation_message_id, по нему сообщение можно изменить
+async function sendRaw(peer, message, keyboard) {
+  const params = {
+    peer_ids: String(peer),
+    random_id: Math.floor(Math.random() * 2147483647),
+    message: String(message).slice(0, 4000),
+    dont_parse_links: 1,
+    disable_mentions: 1,
+  };
+  if (keyboard) params.keyboard = keyboard;
+  const res = await vk("messages.send", params);
+  const item = Array.isArray(res) ? res[0] : null;
+  if (item && item.error) {
+    const err = new Error(`VK ${item.error.code}: ${item.error.description}`);
+    err.code = item.error.code;
+    throw err;
+  }
+  return item ? item.conversation_message_id || null : null;
+}
+
+// Сообщение с кнопкой-ссылкой. Если в сообществе выключены кнопки, шлём обычным текстом (ссылка есть и в тексте).
+// С wantId возвращает id сообщения в беседе (нужен, чтобы потом дописать статус жалобы), иначе null
+async function sendButton(peer, message, link, label, wantId = false) {
+  const keyboard = link ? JSON.stringify({ inline: true, buttons: [[{ action: { type: "open_link", link, label: label.slice(0, 40) } }]] }) : null;
+  if (wantId) {
+    try {
+      return await sendRaw(peer, message, keyboard);
+    } catch (e) {
+      if (e.code === 917 || e.code === 945) throw e;
+      if (keyboard && (e.code === 911 || e.code === 912)) {
+        try {
+          return await sendRaw(peer, message, null);
+        } catch (e2) {
+          if (e2.code === 917 || e2.code === 945) throw e2;
+        }
+      }
+      // способ отправки не подошёл: шлём обычным образом, но без отслеживания
+    }
+  }
+  if (!keyboard) {
+    await send(peer, message);
+    return null;
+  }
   try {
-    return await vk("messages.send", {
+    await vk("messages.send", {
       peer_id: peer,
       random_id: Math.floor(Math.random() * 2147483647),
       message: String(message).slice(0, 4000),
@@ -86,14 +125,30 @@ async function sendButton(peer, message, link, label) {
     });
   } catch (e) {
     if (e.code !== 911 && e.code !== 912) throw e;
-    return send(peer, message);
+    await send(peer, message);
   }
+  return null;
 }
 
 // ====================== Проверка ======================
 
 const DEFAULT_STALE_MS = 18 * 60 * 60 * 1000; // режим 2 по умолчанию: предупредить через 18 часов
 const DEADLINE_MS = 24 * 60 * 60 * 1000; // из скольких часов считаем просрочку
+
+// Кто проверяет жалобы. Покраска это надпись под ником автора (Хелпер, Администратор и так далее)
+const REVIEWER_RANK = /хелпер|администратор|куратор/; // «Мл. Администратор» тоже подходит, он содержит слово «администратор»
+const CHECKER_RANK = /хелпер|администратор|куратор|лидер/; // для просрочки к ним добавляются лидеры
+// У заместителей лидеров покраски нет, их узнаём по словам в сообщении
+const VERDICT_WORDS = /одобрен|отказан|являюсь заместител|вердикт|примечани|рассмотрено|закрыто|одобряю|отказываю/;
+const normRank = (t) => String(t || "").toLowerCase().replace(/ё/g, "е").replace(/[.\s]+/g, " ").trim();
+const isReviewer = (p) => REVIEWER_RANK.test(normRank(p.banner));
+// Сообщение уже от проверяющего? В первом сообщении темы слова-признаки не ищем: это сама жалоба
+const isChecked = (p, isFirst) => CHECKER_RANK.test(normRank(p.banner)) || (!isFirst && VERDICT_WORDS.test(normRank(p.text)));
+
+const TRACK_TTL_MS = 7 * 24 * 60 * 60 * 1000; // сколько дней ждём решения по жалобе
+const MAX_TRACK_CHECKS = 30; // сколько жалоб проверяем за один заход, чтобы не нагружать форум
+
+const statusLine = (w) => (w.st === 1 ? "🔎 Жалоба была взята на рассмотрение" : w.st === 2 ? `✅ РАССМОТРЕЛ ${w.nick}` : "✅ ЖАЛОБА РАССМОТРЕНА");
 
 async function runOnce() {
   const state = await workerCall("/api/state");
@@ -104,7 +159,7 @@ async function runOnce() {
   for (const c of state.chats) {
     for (const sub of c.subs) {
       if (!groups.has(sub.id)) groups.set(sub.id, { sub, members: [] });
-      groups.get(sub.id).members.push({ peer: c.peer, sub, cursor: sub.cursor });
+      groups.get(sub.id).members.push({ peer: c.peer, sub, cursor: sub.cursor, track: Array.isArray(sub.track) ? sub.track.slice() : [], trackChanged: false });
     }
   }
   report.subs = groups.size;
@@ -142,6 +197,11 @@ async function runOnce() {
       if (g.sub.kind === "thread" && mem.sub.mode === 2) {
         const last = data.items[data.items.length - 1];
         const done = mem.cursor || 0; // id последнего сообщения, о котором уже предупредили
+        // Последним ответил проверяющий (покраска или слова вердикта): проверено, предупреждать не нужно
+        if (isChecked(last, last.id === data.firstId)) {
+          if (data.title && data.title !== mem.sub.title) updates.push({ peer: mem.peer, id, cursor: done, title: data.title });
+          continue;
+        }
         if (!last.time) {
           report.errors.push(`ссылка №${n}: не удалось определить время последнего сообщения. ${(last.debug || "").replace(/\s+/g, " ").slice(0, 1500)}`);
           continue;
@@ -185,9 +245,14 @@ async function runOnce() {
         let failed = false;
         for (const m of out) {
           try {
-            await sendButton(mem.peer, m.text, m.link, m.label);
+            const cmid = await sendButton(mem.peer, m.text, m.link, m.label, !!m.thread);
             report.sent++;
             lastOkId = m.upTo;
+            // Жалобу берём под наблюдение: когда её рассмотрят, допишем статус к этому сообщению
+            if (cmid && m.thread) {
+              mem.track.push({ t: m.thread, cmid, title: m.title, text: m.text, link: m.link, at: Date.now(), st: 0, fresh: true });
+              mem.trackChanged = true;
+            }
             await sleep(350);
           } catch (e) {
             if (e.code === 917 || e.code === 945) drop.add(mem.peer); // бота убрали из беседы
@@ -205,8 +270,134 @@ async function runOnce() {
     }
   }
 
+  await processTracking(groups, glGroups, report, drop);
+  for (const [id, g] of groups) {
+    if (g.sub.kind !== "forum") continue;
+    for (const mem of g.members) {
+      if (mem.trackChanged) updates.push({ peer: mem.peer, id, track: mem.track.map(({ fresh, ...e }) => e) });
+    }
+  }
+
   if (updates.length || drop.size) await workerCall("/api/state", "POST", { updates, drop: [...drop] });
   return report;
+}
+
+// ====================== Жалобы: ждём решения и дописываем статус ======================
+
+// Заходит в жалобу и смотрит: взяли ли на рассмотрение (метка темы), ответил ли проверяющий
+async function analyzeComplaint(origin, tid) {
+  const base = `${origin}/threads/${tid}`;
+  const first = await getHtml(`${base}/`);
+  const prefix = parsePrefix(first.html);
+  let posts = parsePosts(first.html, Infinity);
+  if (!posts.length) throw new Error("сообщения не найдены");
+  const complaint = posts[0]; // первое сообщение темы: жалоба от обычного игрока, его пропускаем
+  const lastPage = maxPage(first.html);
+  let reviewer = posts.slice(1).find(isReviewer);
+  // Ответов могло набежать на несколько страниц: ищем проверяющего дальше, пока не найдём
+  for (const pg of lastPage > 2 ? [2, lastPage] : lastPage > 1 ? [2] : []) {
+    if (reviewer) break;
+    await sleep(250);
+    const more = parsePosts((await getHtml(`${base}/page-${pg}`)).html, Infinity);
+    posts = posts.concat(more);
+    reviewer = more.find(isReviewer);
+  }
+  const p = normRank(prefix);
+  return {
+    prefix,
+    reviewer: reviewer ? { nick: reviewer.nick || reviewer.author || "неизвестно" } : null,
+    taking: /на рассмотрени/.test(p),
+    finalPrefix: !/на рассмотрени/.test(p) && /одобрен|отказан|рассмотрен|закрыт|решен/.test(p),
+    noBanner: !complaint.banner && !posts.some((x) => x.banner),
+    debug: complaint.bannerDebug || "",
+  };
+}
+
+// Меняет отправленное сообщение. Если нельзя (например, прошло больше суток), пишет новое
+async function updateComplaintMessage(peer, e, w) {
+  const text = `${e.text}\n\n${statusLine(w)}`.slice(0, 4000);
+  const label = "🔗 Открыть жалобу";
+  const keyboard = JSON.stringify({ inline: true, buttons: [[{ action: { type: "open_link", link: e.link, label } }]] });
+  const base = { peer_id: peer, conversation_message_id: e.cmid, message: text, dont_parse_links: 1 };
+  try {
+    try {
+      await vk("messages.edit", { ...base, keyboard });
+    } catch (err) {
+      if (err.code !== 911 && err.code !== 912) throw err;
+      await vk("messages.edit", base);
+    }
+  } catch (err) {
+    if (err.code === 917 || err.code === 945) throw err;
+    await sendButton(peer, `${statusLine(w)}\n\n📝 Жалоба: ${e.title}\n🔗 ${e.link}`, e.link, label);
+  }
+}
+
+async function processTracking(groups, glGroups, report, drop) {
+  const jobs = new Map();
+  for (const [id, g] of groups) {
+    if (glGroups.has(id) || g.sub.kind !== "forum") continue;
+    const origin = new URL(g.sub.url).origin;
+    for (const mem of g.members) {
+      const before = mem.track.length;
+      mem.track = mem.track.filter((e) => Date.now() - e.at < TRACK_TTL_MS); // слишком старые не ждём
+      if (mem.track.length !== before) mem.trackChanged = true;
+      for (const e of mem.track) if (!e.fresh) jobs.set(`${origin}|${e.t}`, { origin, tid: e.t, res: null });
+    }
+  }
+
+  // Если жалоб больше лимита, каждую минуту берём следующую порцию, чтобы дошла очередь до всех
+  const all = [...jobs.values()];
+  const start = all.length > MAX_TRACK_CHECKS ? (Math.floor(Date.now() / 60000) * MAX_TRACK_CHECKS) % all.length : 0;
+  const batch = all.length > MAX_TRACK_CHECKS ? Array.from({ length: MAX_TRACK_CHECKS }, (_, i) => all[(start + i) % all.length]) : all;
+  for (const job of batch) {
+    try {
+      job.res = await analyzeComplaint(job.origin, job.tid);
+      if (job.res.noBanner) report.errors.push(`жалоба ${job.tid}: не нашёл покраску (надпись под ником) у авторов. ${job.res.debug}`.slice(0, 1500));
+    } catch (e) {
+      job.res = { error: e.message };
+    }
+    await sleep(250);
+  }
+
+  for (const [id, g] of groups) {
+    if (glGroups.has(id) || g.sub.kind !== "forum") continue;
+    const origin = new URL(g.sub.url).origin;
+    for (const mem of g.members) {
+      for (const e of mem.track) {
+        const res = jobs.get(`${origin}|${e.t}`)?.res;
+        if (e.fresh || !res) continue;
+        if (res.error) {
+          if (/ответил (404|410)/.test(res.error)) {
+            e.done = true; // тему удалили
+            mem.trackChanged = true;
+          } else report.errors.push(`жалоба ${e.t}: ${res.error}`);
+          continue;
+        }
+        const w = res.reviewer ? { st: 2, nick: res.reviewer.nick } : res.taking ? { st: 1 } : res.finalPrefix ? { st: 3 } : null;
+        if (!w || w.st <= (e.st || 0)) continue;
+        try {
+          await updateComplaintMessage(mem.peer, e, w);
+          report.sent++;
+        } catch (err) {
+          if (err.code === 917 || err.code === 945) drop.add(mem.peer);
+          else {
+            e.f = (e.f || 0) + 1; // не получилось: попробуем снова, но не бесконечно
+            if (e.f >= 5) e.done = true;
+            report.errors.push(`не удалось обновить жалобу ${e.t}: ${err.message}`);
+          }
+          mem.trackChanged = true;
+          continue;
+        }
+        e.st = w.st;
+        if (w.st >= 2) e.done = true; // рассмотрена: больше не следим
+        mem.trackChanged = true;
+      }
+      if (mem.track.some((e) => e.done)) {
+        mem.track = mem.track.filter((e) => !e.done);
+        mem.trackChanged = true;
+      }
+    }
+  }
 }
 
 async function getHtml(url) {
@@ -287,6 +478,7 @@ async function readThread(base, minCursor) {
   let page = pageOf(first.url);
   // Подстраховка: если нас не перекинуло, берём номер последней страницы из навигации (1 2 3 ... 20)
   const lastPage = maxPage(first.html);
+  if (lastPage <= 1 || page >= 9999) page = Math.max(1, lastPage); // навигации нет: страница одна; адрес не сменился: мы на последней
   if (lastPage > page && lastPage < 9999) {
     first = await getHtml(`${base}/page-${lastPage}`);
     page = Math.max(pageOf(first.url), lastPage);
@@ -303,7 +495,8 @@ async function readThread(base, minCursor) {
     const prev = await getHtml(`${base}/page-${page}`);
     items = items.concat(parsePosts(prev.html, minCursor));
   }
-  return { title, items: items.sort((a, b) => a.id - b.id) };
+  items.sort((a, b) => a.id - b.id);
+  return { title, items, firstId: page === 1 ? items[0].id : null }; // firstId: id первого сообщения темы, если оно на этой странице
 }
 
 async function readForum(base) {
@@ -391,6 +584,36 @@ function pageOf(url) {
   return m ? Number(m[1]) : 1;
 }
 
+// Метка темы («На рассмотрении», «Одобрено» и т. п.) из заголовка
+function parsePrefix(html) {
+  const h1 = (html.match(/<h1 class="p-title-value">([\s\S]*?)<\/h1>/) || [])[1] || "";
+  return [...h1.matchAll(/<span class="label[^"]*"[^>]*>([\s\S]*?)<\/span>/g)].map((m) => clean(m[1])).filter(Boolean).join(" ");
+}
+
+// Ник и покраска автора сообщения. Ник стоит над покраской («Администратор», «Хелпер»…)
+function userInfo(art, author) {
+  const nameBlock = (art.match(/<h4[^>]*class="[^"]*\bmessage-name\b[^"]*"[^>]*>([\s\S]*?)<\/h4>/i) || [])[1];
+  const nick = (nameBlock && clean(nameBlock)) || author;
+  const b = art.match(/<(em|div|span|strong)\b[^>]*class="(?:[^"]*\s)?userBanner(?:\s[^"]*)?"[^>]*>([\s\S]*?)<\/\1>/i);
+  let banner = b ? clean(b[2]) : "";
+  const cut = art.search(/message-cell--main|message-main|<div class="bbWrapper"/);
+  const region = art.slice(0, cut > -1 ? cut : 4000);
+  if (!banner) {
+    // Запасной вариант: надпись с рангом в блоке автора (ник и подпись пользователя не считаем)
+    const text = clean(region.replace(/<h4[\s\S]*?<\/h4>/i, "").replace(/<h5[\s\S]*?<\/h5>/i, ""));
+    banner = (text.match(/(?:мл\.?|гл\.?|зам\.?)?\s*(?:администратор|хелпер|куратор|лидер|пользователь)/i) || [""])[0].trim();
+  }
+  let debug = "";
+  if (!banner) {
+    const tags = [...region.matchAll(/<(\w+)([^>]*)>/g)].slice(0, 40).map((m) => {
+      const cls = (m[2].match(/class="([^"]*)"/) || [])[1];
+      return cls ? `<${m[1]} ${cls.slice(0, 70)}>` : "";
+    });
+    debug = `блок автора: ${tags.filter(Boolean).slice(0, 14).join(" ")}`;
+  }
+  return { nick, banner, debug };
+}
+
 function parseTitle(html) {
   const h1 = html.match(/<h1 class="p-title-value">([\s\S]*?)<\/h1>/);
   if (h1) return clean(h1[1]) || "без названия";
@@ -410,6 +633,10 @@ function parsePosts(html, minId) {
     const s = starts[i];
     const post = { id: s.id };
     const end = html.indexOf("</article>", s.index);
+    const info = userInfo(html.slice(s.index, end > -1 ? end : s.index + 30000), decodeEntities((s.tag.match(/data-author="([^"]*)"/) || [])[1] || ""));
+    post.nick = info.nick;
+    post.banner = info.banner;
+    if (info.debug) post.bannerDebug = info.debug;
     const time = postTime(html.slice(s.index, end > -1 ? end : s.index + 30000), s.id);
     if (time) post.time = time;
     else if (i === starts.length - 1) post.debug = debugHead(html.slice(s.index, end > -1 ? end : s.index + 30000));
@@ -565,6 +792,8 @@ function buildMessages(sub, title, items, origin) {
     upTo: it.id,
     link: sub.kind === "forum" ? it.link : `${origin}/posts/${it.id}/`,
     label: sub.kind === "forum" ? "📝 Рассмотреть жалобу" : "💬 Открыть сообщение",
+    thread: sub.kind === "forum" ? it.id : null,
+    title: it.title,
   }));
   if (rest.length) {
     const lines = rest.slice(0, 12).map((it) =>
@@ -589,7 +818,7 @@ function withSection(text, title) {
 
 // ====================== Запуск ======================
 
-export { runOnce, closeBrowser, parsePosts };
+export { runOnce, closeBrowser, parsePosts, parsePrefix };
 
 async function main() {
   for (const k of ["WORKER_URL", "API_KEY", "VK_TOKEN"]) {

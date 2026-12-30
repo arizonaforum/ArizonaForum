@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { runGerstlix, closeGerstlix } from "./gerstlix.mjs";
+import { runCheckJb } from "./checkjb.mjs";
 
 const API_VERSION = "5.199";
 const { WORKER_URL, API_KEY, VK_TOKEN } = process.env;
@@ -35,6 +36,10 @@ const COOKIES = parseCookies(FORUM_COOKIE);
 const COOKIE_HEADER = COOKIES.map((c) => `${c.name}=${c.value}`).join("; ");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Раздел жалоб на администрацию, который проверяет /checkjb
+const JB_FORUM = (process.env.JB_FORUM || "https://forum.arizona-rp.com/forums/3870").replace(/\/+$/, "");
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 
 // ====================== Воркер (настройки) ======================
 
@@ -278,7 +283,24 @@ async function runOnce() {
     }
   }
 
-  if (updates.length || drop.size) await workerCall("/api/state", "POST", { updates, drop: [...drop] });
+  // Жалобы на администрацию: ищем в них ники и тэги админов, подписавшихся командой /checkjb
+  let jb = null;
+  const jbState = state.checkjb;
+  if (jbState && ((jbState.admins || []).length || (jbState.tests || []).length)) {
+    try {
+      jb = await runCheckJb({
+        state: jbState,
+        deps: { getHtml, readForum, sendButton, downloadImage, sleep, forumUrl: JB_FORUM },
+        report,
+        drop,
+        skipPrefixed: SKIP_PREFIXED,
+      });
+    } catch (e) {
+      report.errors.push(`checkjb: ${e.message}`);
+    }
+  }
+
+  if (updates.length || drop.size || jb) await workerCall("/api/state", "POST", { updates, drop: [...drop], ...(jb ? { checkjb: jb } : {}) });
   return report;
 }
 
@@ -471,6 +493,50 @@ async function getHtmlBrowser(url) {
   } finally {
     await page.close().catch(() => {});
   }
+}
+
+// ====================== Картинки жалоб ======================
+
+// Скачивает файл. Для картинок на самом форуме нужны куки (и браузер, если форум закрыт проверкой)
+async function fetchBinary(url) {
+  const origin = new URL(url).origin;
+  const sameSite = origin === new URL(JB_FORUM).origin;
+  if (sameSite && process.env.USE_BROWSER === "1") {
+    const { context } = await openBrowser(origin);
+    const r = await context.request.get(url, { timeout: 30000 });
+    if (!r.ok()) throw new Error(`картинка ответила ${r.status()}`);
+    return { buf: await r.body(), type: r.headers()["content-type"] || "" };
+  }
+  const headers = { "User-Agent": USER_AGENT, Accept: "image/*,text/html;q=0.8,*/*;q=0.5", Referer: JB_FORUM + "/" };
+  if (sameSite && COOKIE_HEADER) headers["Cookie"] = COOKIE_HEADER;
+  const r = await fetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(30000) });
+  if (!r.ok) throw new Error(`картинка ответила ${r.status}`);
+  const buf = Buffer.from(await r.arrayBuffer());
+  return { buf, type: r.headers.get("content-type") || "" };
+}
+
+// Картинка жалобы в виде Buffer. Если по ссылке страница с одной картинкой (yapx.ru и похожие), берём её из og:image.
+// Возвращает null, если это не картинка (видео, YouTube и т. п.)
+async function downloadImage(url, { allowPage = false } = {}) {
+  const abs = new URL(url, JB_FORUM + "/").href;
+  if (!/^https?:/i.test(abs)) return null;
+  if (/youtu\.?be|rutube|twitch\.tv|tiktok\.com|vk\.com\/video|vkvideo|\.(mp4|mov|avi|webm)(\?|#|$)/i.test(abs)) return null;
+  const tooBig = (b) => {
+    if (b.length > MAX_IMAGE_BYTES) throw new Error("картинка слишком большая");
+    return b;
+  };
+  const res = await fetchBinary(abs);
+  const isImage = res.type.startsWith("image/") || (/\.(png|jpe?g|webp|gif|bmp)(\?|#|$)/i.test(abs) && !res.type.includes("html"));
+  if (isImage) return tooBig(res.buf);
+  if (allowPage && res.type.includes("html")) {
+    const html = res.buf.toString("utf8");
+    const og = (html.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i) || html.match(/<meta[^>]+content="([^"]+)"[^>]+property="og:image"/i) || [])[1];
+    if (og) {
+      const img = await fetchBinary(new URL(decodeEntities(og), abs).href);
+      if (img.type.startsWith("image/")) return tooBig(img.buf);
+    }
+  }
+  return null;
 }
 
 async function readThread(base, minCursor) {

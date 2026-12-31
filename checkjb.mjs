@@ -517,13 +517,13 @@ export async function runCheckJb({ state, deps, report, drop, skipPrefixed }) {
       await deps.sendButton(t.peer, `🧪 Не удалось проверить жалобу: ${e.message}`, null, "").catch(() => {});
     }
   }
-  if (!admins.length) return out;
+  if (!admins.length) return changed(out, state);
 
   const list = await deps.readForum(deps.forumUrl);
   const items = list.items.sort((a, b) => a.id - b.id);
   if (out.cursor === null) {
     out.cursor = items.length ? items[items.length - 1].id : 0; // первый запуск: старые жалобы не трогаем
-    return out;
+    return changed(out, state);
   }
 
   let done = 0;
@@ -560,5 +560,11 @@ export async function runCheckJb({ state, deps, report, drop, skipPrefixed }) {
     await deps.sleep(300);
   }
   for (const id of Object.keys(out.retries)) if (Number(id) <= out.cursor) delete out.retries[id];
-  return out;
+  return changed(out, state);
+}
+
+// Воркеру отправляем только изменения: каждая запись в его хранилище на счету (у бесплатного плана 1000 записей в сутки)
+function changed(out, state) {
+  const same = out.cursor === (state.cursor ?? null) && JSON.stringify(out.retries) === JSON.stringify(state.retries || {}) && !out.testsDone.length;
+  return same ? null : out;
 }

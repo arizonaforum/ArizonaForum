@@ -290,7 +290,7 @@ async function runOnce() {
     try {
       jb = await runCheckJb({
         state: jbState,
-        deps: { getHtml, readForum, sendButton, downloadImage, sleep, forumUrl: JB_FORUM },
+        deps: { getHtml, readForum, sendButton, downloadImages, sleep, forumUrl: JB_FORUM },
         report,
         drop,
         skipPrefixed: SKIP_PREFIXED,
@@ -497,8 +497,15 @@ async function getHtmlBrowser(url) {
 
 // ====================== Картинки жалоб ======================
 
+const MAX_PER_LINK = 3; // сколько картинок берём с одной страницы-галереи
+const VIDEO = /youtu\.?be|rutube|twitch\.tv|tiktok\.com|vk\.com\/video|vkvideo|\.(mp4|mov|avi|webm)(\?|#|$)/i;
+// Не скриншоты: логотипы, иконки, превью, счётчики
+const JUNK = /logo|favicon|icon|avatar|sprite|banner|pixel|spacer|emoji|smilie|\/thumbs?\/|\.th\.|_th\.|[-_]thumb|counter|mc\.yandex|\.svg(\?|$)|\.ico(\?|$)/i;
+const IMG_EXT = /\.(?:png|jpe?g|webp|gif|bmp)(?:[?#]|$)/i;
+const regDomain = (h) => h.split(".").slice(-2).join(".");
+
 // Скачивает файл. Для картинок на самом форуме нужны куки (и браузер, если форум закрыт проверкой)
-async function fetchBinary(url) {
+async function fetchBinary(url, referer) {
   const origin = new URL(url).origin;
   const sameSite = origin === new URL(JB_FORUM).origin;
   if (sameSite && process.env.USE_BROWSER === "1") {
@@ -507,7 +514,7 @@ async function fetchBinary(url) {
     if (!r.ok()) throw new Error(`картинка ответила ${r.status()}`);
     return { buf: await r.body(), type: r.headers()["content-type"] || "" };
   }
-  const headers = { "User-Agent": USER_AGENT, Accept: "image/*,text/html;q=0.8,*/*;q=0.5", Referer: JB_FORUM + "/" };
+  const headers = { "User-Agent": USER_AGENT, Accept: "image/*,text/html;q=0.8,*/*;q=0.5", "Accept-Language": "ru-RU,ru;q=0.9", Referer: referer || JB_FORUM + "/" };
   if (sameSite && COOKIE_HEADER) headers["Cookie"] = COOKIE_HEADER;
   const r = await fetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(30000) });
   if (!r.ok) throw new Error(`картинка ответила ${r.status}`);
@@ -515,28 +522,70 @@ async function fetchBinary(url) {
   return { buf, type: r.headers.get("content-type") || "" };
 }
 
-// Картинка жалобы в виде Buffer. Если по ссылке страница с одной картинкой (yapx.ru и похожие), берём её из og:image.
-// Возвращает null, если это не картинка (видео, YouTube и т. п.)
-async function downloadImage(url, { allowPage = false } = {}) {
+const isImageRes = (res, url) => res.type.startsWith("image/") || (IMG_EXT.test(url) && !res.type.includes("html"));
+
+// Адреса картинок на странице галереи: метаданные (og:image), теги <img> и ссылки на файлы на том же сайте.
+// Так читаются и yapx.ru (там картинка лежит в <img> на i.yapx.ru), и imgur, и fotora.ru
+function imageCandidates(html, pageUrl) {
+  const pageHost = new URL(pageUrl).hostname;
+  const out = [];
+  const add = (raw, trusted) => {
+    if (!raw) return;
+    let u;
+    try {
+      u = new URL(decodeEntities(String(raw)).replace(/\\\//g, "/"), pageUrl);
+    } catch {
+      return;
+    }
+    if (!/^https?:$/.test(u.protocol) || JUNK.test(u.href) || out.includes(u.href)) return;
+    if (!trusted && !(IMG_EXT.test(u.href) && regDomain(u.hostname) === regDomain(pageHost))) return;
+    out.push(u.href);
+  };
+  for (const m of html.matchAll(/<meta[^>]+(?:property|name)="(?:og:image(?::secure_url)?|twitter:image(?::src)?)"[^>]*>/gi)) add((m[0].match(/content="([^"]+)"/i) || [])[1], true);
+  for (const m of html.matchAll(/<link[^>]+rel="image_src"[^>]*>/gi)) add((m[0].match(/href="([^"]+)"/i) || [])[1], true);
+  for (const m of html.matchAll(/<img\b[^>]*>/gi)) add((m[0].match(/\bdata-(?:src|original|full)="([^"]+)"/i) || m[0].match(/\bsrc="([^"]+)"/i) || [])[1], false);
+  for (const m of html.matchAll(/https?:\\?\/\\?\/[^"'\s<>()]+?\.(?:png|jpe?g|webp)(?:\?[^"'\s<>()]*)?/gi)) add(m[0], false);
+  return out;
+}
+
+// Картинки по ссылке из жалобы: прямая ссылка на файл или страница галереи (imgur, yapx.ru, fotora.ru и т. п.).
+// Возвращает [{ buf, url }], пустой список, если там не картинка (видео и подобное)
+async function downloadImages(url) {
   const abs = new URL(url, JB_FORUM + "/").href;
-  if (!/^https?:/i.test(abs)) return null;
-  if (/youtu\.?be|rutube|twitch\.tv|tiktok\.com|vk\.com\/video|vkvideo|\.(mp4|mov|avi|webm)(\?|#|$)/i.test(abs)) return null;
-  const tooBig = (b) => {
+  if (!/^https?:/i.test(abs) || VIDEO.test(abs)) return [];
+  const checked = (b) => {
     if (b.length > MAX_IMAGE_BYTES) throw new Error("картинка слишком большая");
     return b;
   };
-  const res = await fetchBinary(abs);
-  const isImage = res.type.startsWith("image/") || (/\.(png|jpe?g|webp|gif|bmp)(\?|#|$)/i.test(abs) && !res.type.includes("html"));
-  if (isImage) return tooBig(res.buf);
-  if (allowPage && res.type.includes("html")) {
-    const html = res.buf.toString("utf8");
-    const og = (html.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i) || html.match(/<meta[^>]+content="([^"]+)"[^>]+property="og:image"/i) || [])[1];
-    if (og) {
-      const img = await fetchBinary(new URL(decodeEntities(og), abs).href);
-      if (img.type.startsWith("image/")) return tooBig(img.buf);
+
+  // imgur.com/AbCdEf1 это страница, а файл лежит на i.imgur.com/AbCdEf1.png
+  const imgur = abs.match(/^https?:\/\/(?:www\.|m\.)?imgur\.com\/(?!a\/|gallery\/)([A-Za-z0-9]{5,8})\/?(?:[?#].*)?$/);
+  if (imgur) {
+    for (const ext of ["png", "jpg"]) {
+      try {
+        const r = await fetchBinary(`https://i.imgur.com/${imgur[1]}.${ext}`, abs);
+        if (r.type.startsWith("image/") && r.buf.length > 3000) return [{ buf: checked(r.buf), url: `https://i.imgur.com/${imgur[1]}.${ext}` }];
+      } catch {}
     }
   }
-  return null;
+
+  const res = await fetchBinary(abs, JB_FORUM + "/");
+  if (isImageRes(res, abs)) return [{ buf: checked(res.buf), url: abs }];
+  if (!res.type.includes("html")) return [];
+
+  const found = [];
+  let firstError = null;
+  for (const u of imageCandidates(res.buf.toString("utf8"), abs).slice(0, 8)) {
+    if (found.length >= MAX_PER_LINK) break;
+    try {
+      const r = await fetchBinary(u, abs);
+      if (isImageRes(r, u) && r.buf.length > 5000) found.push({ buf: checked(r.buf), url: u }); // совсем маленькие файлы это иконки
+    } catch (e) {
+      firstError ||= e;
+    }
+  }
+  if (!found.length && firstError) throw firstError;
+  return found;
 }
 
 async function readThread(base, minCursor) {

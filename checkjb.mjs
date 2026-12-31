@@ -12,8 +12,9 @@ import { join } from "node:path";
 
 const run = promisify(execFile);
 
-const MAX_PER_RUN = 4; // сколько новых жалоб обрабатываем за один заход (распознавание небыстрое)
-const MAX_IMAGES = 6; // сколько картинок из одной жалобы распознаём
+const MAX_PER_RUN = 3; // сколько новых жалоб обрабатываем за один заход (распознавание небыстрое)
+const MAX_IMAGES = 5; // сколько картинок из одной жалобы распознаём
+const HISTORY_DAYS = 14; // на скриншоте истории наказаний смотрим строки только за последние 2 недели
 const MAX_RETRIES = 3; // сколько раз пробуем жалобу, если форум или картинки не открылись
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 
@@ -63,9 +64,10 @@ export function findNick(nick, text, { ocr = false } = {}) {
   const need = collapse(String(nick).toLowerCase());
   const len = need.length;
   if (len < 5) return null;
-  const k = len < 6 ? 0 : Math.min(3, Math.floor(len * (ocr ? 0.3 : 0.2)));
+  const k = len < 6 ? 0 : Math.min(3, Math.floor(len * (ocr ? 0.22 : 0.2)));
   const tokens = tokenize(text);
-  for (const variant of ["look", "translit"]) {
+  // Русскую транслитерацию применяем только к тексту жалобы: на скриншотах ники латиницей, а транслит русских слов даёт ложные совпадения
+  for (const variant of ocr ? ["look"] : ["look", "translit"]) {
     const norm = tokens.map((t) => collapse(normText(t, variant, ocr)));
     // Сначала короткие окна из 1 слова, потом из 2 и 3: так в ответ попадает сам ник, без соседнего мусора
     for (let w = 1; w <= 3; w++) {
@@ -195,6 +197,95 @@ export function parseComplaint(bodyHtml) {
   return { text: plain(text), sections, fallback, found: { punish: !!heads.find((h) => h.kind === "punish"), login: !!heads.find((h) => h.kind === "login") } };
 }
 
+// ====================== Строки истории наказаний ======================
+// На скриншоте обычно окно «История наказаний»: [2026-12-31 01:09:52] A: NICK[429] ЗАГЛУШИЛ ИГРОКА X НА 120 МИНУТ. ПРИЧИНА: … // ТЭГ
+
+const DAY = 24 * 60 * 60 * 1000;
+const DATE_RE = /(20\d\d)\s*[-–.~:]\s*(\d{1,2})\s*[-–.~:]\s*(\d{1,2})/;
+
+function lineDate(line) {
+  const m = line.match(DATE_RE);
+  if (!m) return null;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return Date.UTC(y, mo - 1, d);
+}
+
+// Строка не старше двух недель (день в день плюс сутки запаса на часовые пояса)
+function recentDay(d, now) {
+  const age = (Math.floor(now / DAY) * DAY - d) / DAY;
+  return age <= HISTORY_DAYS && age >= -1;
+}
+
+const squash = (x, ocr = false) => normText(x, "look", ocr).replace(/[^\p{L}\p{N}]/gu, "");
+
+function lev(a, b) {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cur = row[j];
+      row[j] = Math.min(row[j] + 1, row[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = cur;
+    }
+  }
+  return row[b.length];
+}
+
+// После последнего «//», «/», «|» и подобных знаков идёт тэг администратора
+const TAIL = /(?:[\/\\|~#@*]+|\s[-–—]+\s)\s*([^\/\\|~#@*]{1,40})$/;
+
+// Тэг в конце строки. Допускает обрезанный конец («K.Mil» вместо «K.Miller») и одну ошибку распознавания
+export function tagAtEnd(tag, line) {
+  const want = squash(tag);
+  if (want.length < 2) return null;
+  const m = String(line).trim().match(TAIL);
+  if (!m) return null;
+  const got = squash(m[1], true);
+  if (got.length < 2) return null;
+  if (got === want) return { kind: "точно" };
+  if (got.length >= 3 && got.length < want.length && want.startsWith(got)) return { kind: "начало тэга, строка обрезана" };
+  if (got.length >= 4 && want.length > got.length && lev(want.slice(0, got.length), got) <= 1) return { kind: "начало тэга, строка обрезана" };
+  if (got.length >= 4 && want.length >= 4 && Math.abs(got.length - want.length) <= 1 && lev(got, want) <= 1) return { kind: "похоже" };
+  return null;
+}
+
+const oneLine = (l) => l.replace(/\s+/g, " ").trim().slice(0, 170);
+
+// Ищет администратора на распознанном скриншоте.
+// История наказаний (несколько строк с датами): смотрим строки за последние 2 недели, ищем ник администратора
+// или его тэг в конце причины. Остальные скриншоты (чат, окно блокировки): ищем ник или тэг по всему тексту.
+export function findInShot(admin, text, now = Date.now()) {
+  const lines = String(text).split("\n").map((l) => l.trim()).filter(Boolean);
+  const dated = lines.map((l) => ({ l, d: lineDate(l) })).filter((x) => x.d !== null);
+  const day = (d) => new Date(d).toISOString().slice(0, 10);
+  if (dated.length >= 2) {
+    for (const { l, d } of dated) {
+      if (!recentDay(d, now)) continue;
+      const n = findNick(admin.nick, l, { ocr: true });
+      if (n) return { what: "ник", via: "ник администратора в строке наказания", snippet: oneLine(l), date: day(d) };
+      const t = admin.tag ? tagAtEnd(admin.tag, l) : null;
+      if (t) return { what: "тэг", via: `тэг в конце причины (${t.kind})`, snippet: oneLine(l), date: day(d) };
+    }
+    return null;
+  }
+  const n = findNick(admin.nick, text, { ocr: true });
+  if (n) return { what: "ник", via: "ник на скриншоте", snippet: n.snippet };
+  for (const l of lines) {
+    const t = admin.tag ? tagAtEnd(admin.tag, l) : null;
+    if (t) return { what: "тэг", via: `тэг в конце строки (${t.kind})`, snippet: oneLine(l) };
+  }
+  const t = admin.tag ? findTag(admin.tag, text, { ocr: true }) : null;
+  return t ? { what: "тэг", via: "тэг на скриншоте", snippet: t.snippet } : null;
+}
+
+// Сколько строк с датами и сколько из них свежих (для отчёта проверки)
+function historyStats(text, now = Date.now()) {
+  const dated = String(text).split("\n").map(lineDate).filter((d) => d !== null);
+  return { dated: dated.length, recent: dated.filter((d) => recentDay(d, now)).length };
+}
+
 // ====================== Распознавание картинок ======================
 
 let tools = null;
@@ -208,25 +299,34 @@ async function works(cmd, args) {
   }
 }
 
-// Находит tesseract и ImageMagick. В GitHub Actions при необходимости устанавливает (один раз за запуск)
+const listLangs = async () => {
+  try {
+    return (await run("tesseract", ["--list-langs"], { timeout: 15000 })).stdout;
+  } catch {
+    return "";
+  }
+};
+
+// Находит tesseract (английский и русский словари) и ImageMagick. В GitHub Actions при необходимости устанавливает (один раз за запуск)
 async function ensureTools() {
   if (tools) return tools;
   tools = (async () => {
-    let tess = await works("tesseract", ["--version"]);
-    if (!tess && process.env.GITHUB_ACTIONS) {
+    let langs = await listLangs();
+    if ((!langs || !/\brus\b/.test(langs)) && process.env.GITHUB_ACTIONS) {
       try {
         await run("sudo", ["apt-get", "update", "-qq"], { timeout: 120000 });
-        await run("sudo", ["apt-get", "install", "-y", "-qq", "tesseract-ocr", "imagemagick"], { timeout: 240000 });
+        await run("sudo", ["apt-get", "install", "-y", "-qq", "tesseract-ocr", "tesseract-ocr-rus", "imagemagick"], { timeout: 240000 });
       } catch {}
-      tess = await works("tesseract", ["--version"]);
+      langs = await listLangs();
     }
     const convert = (await works("convert", ["-version"])) ? "convert" : (await works("magick", ["-version"])) ? "magick" : null;
-    return { tesseract: tess, convert };
+    return { tesseract: /\beng\b/.test(langs), lang: /\brus\b/.test(langs) ? "eng+rus" : "eng", convert };
   })();
   return tools;
 }
 
-// Картинка → текст. Пробуем обычную и негативную версии: в играх светлый текст на тёмном фоне
+// Картинка → текст. Две версии (обычная и негатив) и два режима распознавания, все четыре запуска параллельно:
+// на скриншотах игры светлый текст на тёмном фоне, а выделенные строки списка читаются только в одном из вариантов
 export async function ocrImage(buffer) {
   const t = await ensureTools();
   if (!t.tesseract) throw new Error("не установлен tesseract (распознавание текста)");
@@ -234,7 +334,7 @@ export async function ocrImage(buffer) {
   try {
     const src = join(dir, "in");
     await writeFile(src, buffer);
-    const files = [src];
+    const files = [];
     if (t.convert) {
       let scale = "250%";
       try {
@@ -247,20 +347,20 @@ export async function ocrImage(buffer) {
       ]) {
         const out = join(dir, `${name}.png`);
         try {
-          await run(t.convert, [src + "[0]", "-colorspace", "Gray", ...extra, "-resize", scale, "-contrast-stretch", "1%x1%", "-sharpen", "0x1", out], { timeout: 60000 });
+          await run(t.convert, [src + "[0]", "-colorspace", "Gray", ...extra, "-filter", "Lanczos", "-resize", scale, "-contrast-stretch", "1%x1%", "-sharpen", "0x1", out], { timeout: 60000 });
           files.push(out);
         } catch {}
       }
-      files.shift(); // оригинал нужен только если обработка не удалась
-      if (!files.length) files.push(src);
     }
-    const texts = [];
+    if (!files.length) files.push(src);
+    const env = { ...process.env, OMP_THREAD_LIMIT: "1" };
+    const jobs = [];
     for (const f of files) {
-      try {
-        const r = await run("tesseract", [f, "stdout", "-l", "eng", "--psm", "11"], { timeout: 90000, maxBuffer: 10 * 1024 * 1024 });
-        texts.push(r.stdout);
-      } catch {}
+      for (const psm of ["6", "11"]) {
+        jobs.push(run("tesseract", [f, "stdout", "-l", t.lang, "--psm", psm], { timeout: 120000, maxBuffer: 20 * 1024 * 1024, env }).then((r) => r.stdout, () => ""));
+      }
     }
+    const texts = (await Promise.all(jobs)).filter(Boolean);
     if (!texts.length) throw new Error("не удалось распознать картинку");
     return texts.join("\n");
   } finally {
@@ -278,45 +378,73 @@ function snip(s, n = 160) {
   return t.length > n ? t.slice(0, n) + "…" : t || "(текст не распознан)";
 }
 
-function adminMessage(admin, c, hits) {
-  const lines = ["🚨 Новая жалоба на администрацию", `Похоже, она на вас (${admin.nick}).`, "", `📌 ${c.title}`, `👤 Автор: ${c.author}`];
-  if (hits.text) lines.push(`🔎 В тексте жалобы нашёл ${hits.text.what}: «${hits.text.snippet}»`);
-  for (const s of hits.shots) lines.push(`🖼 На ${KIND[s.kind]} нашёл ${s.what}: «${s.snippet}»`);
+// Что с картинками жалобы: none — не приложены, unreadable — не открылись или текст не прочитан, checked — прочитаны
+function shotsState(c) {
+  if (!c.shots.length) return "none";
+  return c.shots.some((s) => s.text) ? "checked" : "unreadable";
+}
+
+const WHY_NO_SHOT = {
+  none: "Скриншотов в жалобе нет, поэтому проверить по ним не удалось.",
+  unreadable: "Скриншоты не удалось открыть или прочитать, поэтому проверить по ним не удалось.",
+  checked: `На скриншотах вашего ника или тэга не нашёл. В истории наказаний я учитываю только строки за последние ${HISTORY_DAYS} дней.`,
+};
+
+// Письмо администратору. Уверенность: sure — есть и в тексте, и на скриншоте; likely — только на скриншоте; unsure — только в тексте
+function adminMessage(admin, c, r) {
+  const lines = ["🚨 Здравствуйте! На вас пришла жалоба."];
+  if (r.tier === "unsure") lines.push("⚠️ Но бот не уверен, на вас ли она или вы просто фигурируете в ней.");
+  if (r.tier === "likely") lines.push("⚠️ В названии и описании вас нет, но на скриншоте есть наказание от вас или с вашим тэгом, поэтому похоже, что жалоба на вас.");
+  lines.push("", `📌 ${c.title}`, `👤 Автор: ${c.author}`);
+  if (r.text) lines.push(`🔎 В тексте жалобы нашёл ${r.text.what}: «${r.text.snippet}»`);
+  for (const s of r.shots) lines.push(`🖼 На ${KIND[s.kind]} нашёл ${s.what}${s.date ? ` (строка от ${s.date})` : ""}: «${s.snippet}»`);
+  if (r.tier === "unsure") lines.push(`ℹ️ ${WHY_NO_SHOT[shotsState(c)]}`);
   lines.push("", `🔗 ${c.link}`);
   return lines.join("\n");
 }
 
 // ====================== Основной разбор одной жалобы ======================
 
-// Скачивает и распознаёт картинки жалобы. Возвращает список { kind, url, text|error }
+// Скачивает и распознаёт картинки жалобы (ссылки на imgur, yapx.ru, fotora.ru и т. п. открывает и берёт картинки со страницы).
+// Возвращает список { kind, url, text|error }
 async function readShots(complaint, deps) {
-  const list = [];
+  const targets = [];
   const seen = new Set();
   for (const kind of ["punish", "login"]) {
     for (const m of complaint.sections[kind]) {
-      if (seen.has(m.url) || list.length >= MAX_IMAGES) continue;
+      if (seen.has(m.url)) continue;
       seen.add(m.url);
-      list.push({ kind: complaint.fallback ? "any" : kind, url: m.url, link: m.type === "LINK" });
+      targets.push({ kind: complaint.fallback ? "any" : kind, url: m.url });
     }
   }
-  for (const s of list) {
+  const shots = [];
+  for (const t of targets) {
+    if (shots.length >= MAX_IMAGES) break;
     try {
-      const img = await deps.downloadImage(s.url, { allowPage: s.link });
-      if (!img) {
-        s.skipped = "это не картинка (видео или страница)";
+      const imgs = await deps.downloadImages(t.url);
+      if (!imgs.length) {
+        shots.push({ kind: t.kind, url: t.url, skipped: "это не картинка (видео или страница без картинок)" });
         continue;
       }
-      s.text = await ocrImage(img);
+      for (const img of imgs) {
+        if (shots.length >= MAX_IMAGES) break;
+        const shot = { kind: t.kind, url: img.url || t.url };
+        try {
+          shot.text = await ocrImage(img.buf);
+        } catch (e) {
+          shot.error = e.message;
+        }
+        shots.push(shot);
+      }
     } catch (e) {
-      s.error = e.message;
-      s.transient = !/не картинка|слишком|404|410|403/.test(e.message);
+      shots.push({ kind: t.kind, url: t.url, error: e.message, transient: !/не картинка|слишком|404|410|403/.test(e.message) });
     }
   }
-  return list;
+  return shots;
 }
 
 // Читает жалобу и проверяет её по всем админам. admins: [{peer, nick, tag}]
-export async function analyzeComplaint(link, admins, deps, { full = false } = {}) {
+export async function analyzeComplaint(link, admins, deps) {
   const page = await deps.getHtml(link);
   const post = firstPost(page.html);
   if (!post) throw new Error("в теме не нашёл первое сообщение");
@@ -324,53 +452,53 @@ export async function analyzeComplaint(link, admins, deps, { full = false } = {}
   const c = { link, title: titleOf(page.html) || "(без названия)", author: post.author, parsed };
 
   const haystack = `${c.title}\n${parsed.text}`;
-  const results = admins.map((admin) => ({ admin, text: findAdmin(admin, haystack), shots: [] }));
-  c.results = results;
-
-  // Картинки распознаём, только если ник или тэг уже нашёлся в тексте (или это проверка командой test)
-  if (full || results.some((r) => r.text)) {
-    c.shots = await readShots(parsed, deps);
-    for (const r of results) {
-      if (!full && !r.text) continue;
-      for (const s of c.shots) {
-        if (!s.text) continue;
-        const hit = findAdmin(r.admin, s.text, { ocr: true });
-        if (hit) {
-          r.shots.push({ kind: s.kind, ...hit });
-          (s.hits ||= {})[r.admin.peer] = hit;
-        }
+  const now = Date.now();
+  c.results = admins.map((admin) => ({ admin, text: findAdmin(admin, haystack), shots: [] }));
+  c.shots = await readShots(parsed, deps);
+  for (const s of c.shots) {
+    if (!s.text) continue;
+    s.stats = historyStats(s.text, now);
+    for (const r of c.results) {
+      const hit = findInShot(r.admin, s.text, now);
+      if (hit) {
+        r.shots.push({ kind: s.kind, ...hit });
+        (s.hits ||= {})[r.admin.peer] = hit;
       }
     }
-  } else c.shots = [];
+  }
+  for (const r of c.results) r.tier = r.text && r.shots.length ? "sure" : r.shots.length ? "likely" : r.text ? "unsure" : null;
   c.transientFail = c.shots.length > 0 && c.shots.every((s) => s.transient);
   return c;
 }
 
-// Отчёт по проверке командой /checkjb test: что нашёл и почему жалоба дошла бы или нет
+// Отчёт по проверке командой /checkjb test: что нашёл и дошла бы ли жалоба
 function testReport(c, r) {
   const sec = (name, kind) => {
     const found = c.parsed.found[kind];
     const n = c.parsed.sections[kind].length;
-    if (c.parsed.fallback) return null;
     return `▫️ Пункт «${name}»: ${!found ? "не нашёл в жалобе" : n ? `картинок/ссылок: ${n}` : "ничего не приложено"}`;
   };
   const lines = ["🧪 Проверка жалобы", `📌 ${c.title}`, `🔗 ${c.link}`, ""];
   if (c.parsed.fallback) lines.push("▫️ Пунктов «Скриншот выдачи наказания» и «Скриншот при входе» в жалобе не нашёл, смотрю все картинки.");
   else lines.push(sec("Скриншот выдачи наказания", "punish"), sec("Скриншот при входе в игру", "login"));
   lines.push(`▫️ В названии и описании: ${r.text ? `нашёл ${r.text.what} «${r.text.snippet}»` : "вас не нашёл"}`);
-  (c.shots || []).forEach((s, i) => {
+  c.shots.forEach((s, i) => {
     const hit = s.hits && s.hits[r.admin.peer];
-    lines.push(`▫️ Картинка ${i + 1} (${KIND_NAME[s.kind]}): ${s.error ? `ошибка: ${s.error}` : s.skipped ? s.skipped : hit ? `нашёл ${hit.what} «${hit.snippet}»` : `вас не нашёл. Распознано: «${snip(s.text, 120)}»`}`);
+    const hist = s.stats && s.stats.dated >= 2 ? ` Строк истории с датами: ${s.stats.dated}, за последние ${HISTORY_DAYS} дн.: ${s.stats.recent}.` : "";
+    lines.push(
+      `▫️ Картинка ${i + 1} (${KIND_NAME[s.kind]}): ` +
+        (s.error ? `ошибка: ${s.error}` : s.skipped ? s.skipped : hit ? `нашёл ${hit.what}${hit.date ? ` (строка от ${hit.date})` : ""}: «${snip(hit.snippet, 110)}»${hist}` : `вас не нашёл.${hist} Распознано: «${snip(s.text, 110)}»`)
+    );
   });
-  const ok = r.text && r.shots.length;
-  lines.push("", ok ? "✅ Итог: такая жалоба дошла бы до вас." : `❌ Итог: такая жалоба до вас не дошла бы (${!r.text ? "в названии и описании нет вашего ника или тэга" : !(c.shots || []).length ? "нет скриншотов" : "на скриншотах не нашёл ваш ник или тэг"}).`);
+  const verdict = { sure: "✅ Итог: жалоба дошла бы до вас, бот уверен.", likely: "✅ Итог: жалоба дошла бы до вас (нашёл только на скриншоте).", unsure: "✅ Итог: жалоба дошла бы до вас, но с пометкой, что бот не уверен (вы найдены только в тексте).", null: "❌ Итог: до вас такая жалоба не дошла бы: вашего ника и тэга нет ни в тексте, ни на скриншотах." };
+  lines.push("", verdict[r.tier]);
   return lines.join("\n");
 }
 
 // ====================== Запуск из checker.mjs ======================
 
 // state: { admins:[{peer,nick,tag}], cursor, retries:{}, tests:[{peer,url}] }
-// deps: { getHtml, readForum, sendButton, downloadImage, sleep, forumUrl }
+// deps: { getHtml, readForum, sendButton, downloadImages, sleep, forumUrl }
 // Возвращает то, что нужно сохранить в воркере
 export async function runCheckJb({ state, deps, report, drop, skipPrefixed }) {
   const admins = (state.admins || []).filter((a) => a && a.peer && a.nick);
@@ -382,7 +510,7 @@ export async function runCheckJb({ state, deps, report, drop, skipPrefixed }) {
     out.testsDone.push({ peer: t.peer, url: t.url });
     if (!admin) continue;
     try {
-      const c = await analyzeComplaint(t.url, [admin], deps, { full: true });
+      const c = await analyzeComplaint(t.url, [admin], deps);
       await deps.sendButton(t.peer, testReport(c, c.results[0]), c.link, "🔗 Открыть жалобу");
     } catch (e) {
       report.errors.push(`checkjb test: ${e.message}`);
@@ -409,9 +537,11 @@ export async function runCheckJb({ state, deps, report, drop, skipPrefixed }) {
     try {
       const c = await analyzeComplaint(it.link, admins, deps);
       done++;
-      if (c.transientFail) throw new Error("картинки не скачались"); // письма не шлём, чтобы не было повторов при следующей попытке
+      const attempt = (out.retries[it.id] || 0) + 1;
+      // Картинки не скачались из-за сбоя сети: письма не шлём (чтобы не было повторов) и пробуем ещё. С последней попытки шлём что есть
+      if (c.transientFail && attempt < MAX_RETRIES) throw new Error("картинки не скачались");
       for (const r of c.results) {
-        if (!r.text || !r.shots.length) continue;
+        if (!r.tier) continue;
         try {
           await deps.sendButton(r.admin.peer, adminMessage(r.admin, c, r), c.link, "🔗 Открыть жалобу");
           report.sent++;

@@ -137,6 +137,16 @@ async function sendButton(peer, message, link, label, wantId = false) {
 
 // ====================== Проверка ======================
 
+// Если воркер не смог сохранить состояние (например, закончился суточный лимит записей Cloudflare), помним сделанное в этом процессе:
+// иначе каждую минуту одни и те же уведомления отправлялись бы заново
+const localCursor = new Map(); // `${peer}|${id}` → курсор
+const localTrack = new Set(); // `${peer}|${cmid}|${статус}`: жалобы, у которых мы уже обновили сообщение
+let localJb = null; // { cursor, retries } проверки жалоб на администрацию
+const withLocal = (peer, id, cursor) => {
+  const l = localCursor.get(`${peer}|${id}`);
+  return cursor !== null && cursor !== undefined && l !== undefined && l > cursor ? l : cursor;
+};
+
 const DEFAULT_STALE_MS = 18 * 60 * 60 * 1000; // режим 2 по умолчанию: предупредить через 18 часов
 const DEADLINE_MS = 24 * 60 * 60 * 1000; // из скольких часов считаем просрочку
 
@@ -164,7 +174,7 @@ async function runOnce() {
   for (const c of state.chats) {
     for (const sub of c.subs) {
       if (!groups.has(sub.id)) groups.set(sub.id, { sub, members: [] });
-      groups.get(sub.id).members.push({ peer: c.peer, sub, cursor: sub.cursor, track: Array.isArray(sub.track) ? sub.track.slice() : [], trackChanged: false });
+      groups.get(sub.id).members.push({ peer: c.peer, sub, cursor: withLocal(c.peer, sub.id, sub.cursor), track: Array.isArray(sub.track) ? sub.track.slice() : [], trackChanged: false });
     }
   }
   report.subs = groups.size;
@@ -285,7 +295,8 @@ async function runOnce() {
 
   // Жалобы на администрацию: ищем в них ники и тэги админов, подписавшихся командой /checkjb
   let jb = null;
-  const jbState = state.checkjb;
+  let jbState = state.checkjb;
+  if (jbState && localJb && jbState.cursor !== null && jbState.cursor !== undefined && localJb.cursor > jbState.cursor) jbState = { ...jbState, cursor: localJb.cursor, retries: localJb.retries };
   if (jbState && ((jbState.admins || []).length || (jbState.tests || []).length)) {
     try {
       jb = await runCheckJb({
@@ -300,7 +311,21 @@ async function runOnce() {
     }
   }
 
-  if (updates.length || drop.size || jb) await workerCall("/api/state", "POST", { updates, drop: [...drop], ...(jb ? { checkjb: jb } : {}) });
+  if (jb) localJb = { cursor: jb.cursor, retries: jb.retries };
+  for (const u of updates) if (u.cursor !== null && u.cursor !== undefined && Number.isFinite(Number(u.cursor))) localCursor.set(`${u.peer}|${u.id}`, Number(u.cursor));
+  if (updates.length || drop.size || jb) {
+    const body = { updates, drop: [...drop], ...(jb ? { checkjb: jb } : {}) };
+    try {
+      await workerCall("/api/state", "POST", body);
+    } catch (e) {
+      await sleep(2000); // одна повторная попытка
+      try {
+        await workerCall("/api/state", "POST", body);
+      } catch (e2) {
+        report.errors.push(`не удалось сохранить состояние в воркере: ${e2.message}`);
+      }
+    }
+  }
   return report;
 }
 
@@ -387,7 +412,7 @@ async function processTracking(groups, glGroups, report, drop) {
     for (const mem of g.members) {
       for (const e of mem.track) {
         const res = jobs.get(`${origin}|${e.t}`)?.res;
-        if (e.fresh || !res) continue;
+        if (e.fresh || !res || localTrack.has(`${mem.peer}|${e.cmid}|${res.reviewer ? 2 : res.taking ? 1 : 3}`)) continue;
         if (res.error) {
           if (/ответил (404|410)/.test(res.error)) {
             e.done = true; // тему удалили
@@ -411,6 +436,7 @@ async function processTracking(groups, glGroups, report, drop) {
           continue;
         }
         e.st = w.st;
+        localTrack.add(`${mem.peer}|${e.cmid}|${w.st}`);
         if (w.st >= 2) e.done = true; // рассмотрена: больше не следим
         mem.trackChanged = true;
       }

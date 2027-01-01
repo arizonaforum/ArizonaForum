@@ -141,7 +141,30 @@ async function sendButton(peer, message, link, label, wantId = false) {
 // иначе каждую минуту одни и те же уведомления отправлялись бы заново
 const localCursor = new Map(); // `${peer}|${id}` → курсор
 const localTrack = new Set(); // `${peer}|${cmid}|${статус}`: жалобы, у которых мы уже обновили сообщение
-let localJb = null; // { cursor, retries } проверки жалоб на администрацию
+
+// Подключившиеся к /checkjb админы: спрашиваем у воркера один раз и держим в памяти, раз в несколько минут обновляем
+const JB_REFRESH_MS = 3 * 60 * 1000;
+let jbCache = null; // { admins, tests, cursor, retries, at }
+async function loadJb(force = false) {
+  const now = Date.now();
+  if (!force && jbCache && now - jbCache.at < JB_REFRESH_MS) return jbCache;
+  const c = ((await workerCall("/api/jb")) || {}).checkjb;
+  const local = jbCache ? jbCache.cursor : null;
+  if (!c) {
+    jbCache = { admins: [], tests: [], cursor: null, retries: {}, at: now };
+  } else {
+    // Если воркер не смог сохранить наш прошлый курсор, верим своему (он новее)
+    const newer = c.cursor !== null && c.cursor !== undefined && local !== null && local > c.cursor;
+    jbCache = {
+      admins: c.admins || [],
+      tests: c.tests || [],
+      cursor: c.cursor === null || c.cursor === undefined ? null : newer ? local : c.cursor,
+      retries: newer ? jbCache.retries : c.retries || {},
+      at: now,
+    };
+  }
+  return jbCache;
+}
 const withLocal = (peer, id, cursor) => {
   const l = localCursor.get(`${peer}|${id}`);
   return cursor !== null && cursor !== undefined && l !== undefined && l > cursor ? l : cursor;
@@ -293,25 +316,29 @@ async function runOnce() {
     }
   }
 
-  // Жалобы на администрацию: ищем в них ники и тэги админов, подписавшихся командой /checkjb
+  // Жалобы на администрацию: ищем в них ники и тэги админов, подключившихся командой /checkjb.
+  // Список админов берём из памяти, а жалобы разбираем по одной за заход
   let jb = null;
-  let jbState = state.checkjb;
-  if (jbState && localJb && jbState.cursor !== null && jbState.cursor !== undefined && localJb.cursor > jbState.cursor) jbState = { ...jbState, cursor: localJb.cursor, retries: localJb.retries };
-  if (jbState && ((jbState.admins || []).length || (jbState.tests || []).length)) {
-    try {
+  try {
+    const cur = await loadJb();
+    if (cur.admins.length || cur.tests.length) {
       jb = await runCheckJb({
-        state: jbState,
-        deps: { getHtml, readForum, sendButton, downloadImages, sleep, forumUrl: JB_FORUM },
+        state: cur,
+        deps: { getHtml, readForum, sendButton, downloadImages, sleep, forumUrl: JB_FORUM, refreshAdmins: () => loadJb(true) },
         report,
         drop,
         skipPrefixed: SKIP_PREFIXED,
       });
-    } catch (e) {
-      report.errors.push(`checkjb: ${e.message}`);
+      if (jb) {
+        jbCache.cursor = jb.cursor;
+        jbCache.retries = jb.retries;
+        jbCache.tests = jbCache.tests.filter((t) => !jb.testsDone.some((d) => String(d.peer) === String(t.peer) && d.url === t.url));
+      }
     }
+  } catch (e) {
+    report.errors.push(`checkjb: ${e.message}`);
   }
 
-  if (jb) localJb = { cursor: jb.cursor, retries: jb.retries };
   for (const u of updates) if (u.cursor !== null && u.cursor !== undefined && Number.isFinite(Number(u.cursor))) localCursor.set(`${u.peer}|${u.id}`, Number(u.cursor));
   if (updates.length || drop.size || jb) {
     const body = { updates, drop: [...drop], ...(jb ? { checkjb: jb } : {}) };

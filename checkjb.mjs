@@ -12,7 +12,7 @@ import { join } from "node:path";
 
 const run = promisify(execFile);
 
-const MAX_PER_RUN = 3; // сколько новых жалоб обрабатываем за один заход (распознавание небыстрое)
+const MAX_PER_RUN = 1; // новые жалобы разбираем по одной за заход (распознавание небыстрое), остальные ждут следующего захода
 const MAX_IMAGES = 5; // сколько картинок из одной жалобы распознаём
 const HISTORY_DAYS = 14; // на скриншоте истории наказаний смотрим строки только за последние 2 недели
 const MAX_RETRIES = 3; // сколько раз пробуем жалобу, если форум или картинки не открылись
@@ -501,7 +501,8 @@ function testReport(c, r) {
 // deps: { getHtml, readForum, sendButton, downloadImages, sleep, forumUrl }
 // Возвращает то, что нужно сохранить в воркере
 export async function runCheckJb({ state, deps, report, drop, skipPrefixed }) {
-  const admins = (state.admins || []).filter((a) => a && a.peer && a.nick);
+  const valid = (list) => (list || []).filter((a) => a && a.peer && a.nick);
+  let admins = valid(state.admins);
   const out = { cursor: state.cursor ?? null, retries: { ...(state.retries || {}) }, testsDone: [] };
 
   // Проверки командой /checkjb test <ссылка>
@@ -527,12 +528,21 @@ export async function runCheckJb({ state, deps, report, drop, skipPrefixed }) {
   }
 
   let done = 0;
+  let refreshed = false;
   for (const it of items) {
     if (it.id <= out.cursor) continue;
     if (done >= MAX_PER_RUN) break;
     if (skipPrefixed && it.prefix) {
       out.cursor = it.id;
       continue;
+    }
+    // Перед разбором новой жалобы один раз обновляем список админов, чтобы не пропустить только что подключившихся
+    if (!refreshed && deps.refreshAdmins) {
+      refreshed = true;
+      try {
+        admins = valid((await deps.refreshAdmins()).admins);
+      } catch {}
+      if (!admins.length) break;
     }
     try {
       const c = await analyzeComplaint(it.link, admins, deps);
